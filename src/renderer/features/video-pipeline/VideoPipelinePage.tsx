@@ -46,6 +46,7 @@ interface VideoPipelinePageProps {
   onOpenBrowserPool: () => void;
   onOpenSettings?: (tab?: SettingsTabId) => void;
   onHandoffToSubtitlePage: (projectId: string) => Promise<void>;
+  onRequestDeleteSelectedProjects?: () => void;
 }
 
 function extractDroppedPaths(e: DragEvent<HTMLElement>): string[] {
@@ -132,6 +133,7 @@ export function VideoPipelinePage({
   onOpenBrowserPool,
   onOpenSettings,
   onHandoffToSubtitlePage,
+  onRequestDeleteSelectedProjects,
 }: VideoPipelinePageProps) {
   const [googleImageTargetProjectId, setGoogleImageTargetProjectId] = useState<
     string | '__new__' | null
@@ -1045,6 +1047,8 @@ export function VideoPipelinePage({
                 onSelectCue={handleSelectCue}
                 onPatchProject={store.patchProject}
                 onDeleteProject={store.deleteProject}
+                onDeleteSelectedProjects={onRequestDeleteSelectedProjects}
+                pipelineRunning={store.pipeline.running || Boolean(store.batch?.active)}
                 onPickLocalImages={(pid) => store.pickAndAddLocalImages(pid)}
                 onDropLocalImages={(pid, paths) =>
                   store.addLocalAssets(pid, paths)

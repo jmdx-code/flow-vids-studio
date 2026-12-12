@@ -1,11 +1,13 @@
 import {
   Component,
   useCallback,
+  useEffect,
+  useMemo,
   useState,
   type ErrorInfo,
   type ReactNode,
 } from 'react';
-import { AlertCircle, RotateCcw } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Loader2, RotateCcw, Trash2 } from 'lucide-react';
 import type {
   ActiveWorkspacePage,
   SubtitleToolbarBridge,
@@ -89,9 +91,47 @@ function StudioShell() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('templates');
   const [clipboardModalOpen, setClipboardModalOpen] = useState(false);
+  const [confirmBatchDeleteOpen, setConfirmBatchDeleteOpen] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const [focusSubtitleRowId, setFocusSubtitleRowId] = useState<string | null>(null);
   const [subtitleToolbar, setSubtitleToolbar] =
     useState<SubtitleToolbarBridge | null>(null);
+
+  const selectedProjects = useMemo(
+    () => store.projects.filter((p) => p.selected),
+    [store.projects],
+  );
+
+  const handleRequestBatchDeleteProjects = useCallback(() => {
+    if (store.pipeline.running || store.batch?.active) {
+      store.pushToast('warn', '任务运行中，请先停止后再批量删除');
+      return;
+    }
+    if (selectedProjects.length === 0) return;
+    setConfirmBatchDeleteOpen(true);
+  }, [selectedProjects.length, store]);
+
+  const handleConfirmBatchDeleteProjects = useCallback(async () => {
+    if (batchDeleting || selectedProjects.length === 0) return;
+    setBatchDeleting(true);
+    try {
+      await store.deleteProjects(selectedProjects.map((p) => p.id));
+      setConfirmBatchDeleteOpen(false);
+    } finally {
+      setBatchDeleting(false);
+    }
+  }, [batchDeleting, selectedProjects, store]);
+
+  useEffect(() => {
+    if (!confirmBatchDeleteOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !batchDeleting) {
+        setConfirmBatchDeleteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [batchDeleting, confirmBatchDeleteOpen]);
 
   const handleOpenSettings = useCallback((tab?: SettingsTabId) => {
     setSettingsTab(tab ?? 'templates');
@@ -139,11 +179,13 @@ function StudioShell() {
         batch={store.batch}
         components={store.components}
         hasProjects={store.projects.length > 0}
+        selectedProjectCount={selectedProjects.length}
         onOpenBrowserPool={() => setBrowserDrawerOpen(true)}
         onOpenSettings={handleOpenSettings}
         onCreateProject={() => void store.createProject()}
         onOpenClipboardImport={() => setClipboardModalOpen(true)}
         onImportImages={() => void store.pickAndAddLocalImages()}
+        onDeleteSelectedProjects={handleRequestBatchDeleteProjects}
         onStartPipeline={() => void store.startPipeline()}
         onStopPipeline={() => void store.stopPipeline()}
         onStartBatch={() => void store.startBatchRun()}
@@ -160,6 +202,7 @@ function StudioShell() {
           onOpenBrowserPool={() => setBrowserDrawerOpen(true)}
           onOpenSettings={handleOpenSettings}
           onHandoffToSubtitlePage={handleHandoffToSubtitlePage}
+          onRequestDeleteSelectedProjects={handleRequestBatchDeleteProjects}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -221,6 +264,100 @@ function StudioShell() {
         onImportLocalFfmpeg={store.importLocalFfmpegDir}
         onRefreshComponents={store.refreshComponentsStatus}
       />
+
+      {confirmBatchDeleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-batch-delete-title"
+          data-testid="confirm-batch-delete-modal"
+          onClick={() => {
+            if (!batchDeleting) setConfirmBatchDeleteOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-50 text-red-600">
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2
+                  id="confirm-batch-delete-title"
+                  className="text-sm font-semibold text-slate-900"
+                >
+                  确认批量删除 {selectedProjects.length} 个视频项目？
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  将永久删除所选项目记录及其本地缓存片段与参考图，此操作不可撤销。
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 max-h-36 overflow-y-auto rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+              {selectedProjects.slice(0, 6).map((p) => {
+                const readyCount = p.segments.filter((s) => s.status === 'ready').length;
+                return (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 py-0.5"
+                  >
+                    <span className="truncate font-medium">
+                      <span className="font-mono-tabular text-blue-700">
+                        #{p.orderIndex + 1}
+                      </span>{' '}
+                      {p.name}
+                    </span>
+                    <span className="font-mono-tabular shrink-0 text-[11px] text-slate-500">
+                      {readyCount}/{p.segments.length} 就绪
+                      {p.finalVideoPath ? ' · 已拼接' : ''}
+                    </span>
+                  </div>
+                );
+              })}
+              {selectedProjects.length > 6 && (
+                <div className="pt-1 text-[11px] text-slate-500">
+                  … 以及其余 {selectedProjects.length - 6} 个项目
+                </div>
+              )}
+            </div>
+
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="cancel-batch-delete-btn"
+                disabled={batchDeleting}
+                onClick={() => setConfirmBatchDeleteOpen(false)}
+                className="h-8 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-batch-delete-btn"
+                disabled={batchDeleting || selectedProjects.length === 0}
+                onClick={() => void handleConfirmBatchDeleteProjects()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-red-600 px-3.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                {batchDeleting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>删除中…</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>确认删除 {selectedProjects.length} 个项目</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ToastStack toasts={store.toasts} onDismiss={store.dismissToast} />
     </div>

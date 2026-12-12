@@ -497,6 +497,58 @@ export function usePipelineStore() {
     [pushToast],
   );
 
+  const deleteProjects = useCallback(
+    async (
+      projectIds: ReadonlyArray<string>,
+    ): Promise<{ deletedCount: number; failedCount: number }> => {
+      const uniqueIds = Array.from(new Set(projectIds.filter(Boolean)));
+      if (uniqueIds.length === 0) {
+        return { deletedCount: 0, failedCount: 0 };
+      }
+      if (pipeline.running || batch?.active) {
+        pushToast('warn', '任务运行中，请先停止后再批量删除');
+        return { deletedCount: 0, failedCount: 0 };
+      }
+
+      const client = apiRef.current;
+      if (!client) {
+        const idSet = new Set(uniqueIds);
+        setProjects((prev) => prev.filter((p) => !idSet.has(p.id)));
+        pushToast('info', `已批量删除 ${uniqueIds.length} 个项目`);
+        return { deletedCount: uniqueIds.length, failedCount: 0 };
+      }
+
+      const deletedIds = new Set<string>();
+      let failedCount = 0;
+      for (const id of uniqueIds) {
+        try {
+          await client.deleteProject(id);
+          deletedIds.add(id);
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (deletedIds.size > 0) {
+        setProjects((prev) => prev.filter((p) => !deletedIds.has(p.id)));
+      }
+
+      if (failedCount === 0 && deletedIds.size > 0) {
+        pushToast('info', `已批量删除 ${deletedIds.size} 个项目并清理其缓存`);
+      } else if (deletedIds.size > 0 && failedCount > 0) {
+        pushToast(
+          'warn',
+          `已删除 ${deletedIds.size} 个项目，另有 ${failedCount} 个删除失败`,
+        );
+      } else if (failedCount > 0) {
+        pushToast('error', `批量删除失败（${failedCount} 个项目未能删除）`);
+      }
+
+      return { deletedCount: deletedIds.size, failedCount };
+    },
+    [batch?.active, pipeline.running, pushToast],
+  );
+
   const addLocalAssets = useCallback(
     async (projectId: string, sources: string[]): Promise<void> => {
       if (sources.length === 0) return;
@@ -1911,6 +1963,7 @@ export function usePipelineStore() {
     importClipboardProjects,
     patchProject,
     deleteProject,
+    deleteProjects,
     addLocalAssets,
     addUrlAssets,
     pickAndAddLocalImages,

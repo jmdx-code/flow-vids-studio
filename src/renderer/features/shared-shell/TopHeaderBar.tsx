@@ -35,6 +35,7 @@ interface TopHeaderBarProps {
   batch?: BatchWorkflowStatus;
   components: ComponentCenterStatus;
   hasProjects: boolean;
+  selectedProjectCount?: number;
   onOpenBrowserPool: () => void;
   onOpenSettings: (
     tab?: 'templates' | 'presets' | 'automation' | 'components',
@@ -43,6 +44,7 @@ interface TopHeaderBarProps {
   onCreateProject: () => void;
   onOpenClipboardImport: () => void;
   onImportImages: () => void;
+  onDeleteSelectedProjects?: () => void;
   onStartPipeline: () => void;
   onStopPipeline: () => void;
   onStartBatch?: () => void;
@@ -60,11 +62,13 @@ export function TopHeaderBar({
   batch,
   components,
   hasProjects,
+  selectedProjectCount = 0,
   onOpenBrowserPool,
   onOpenSettings,
   onCreateProject,
   onOpenClipboardImport,
   onImportImages,
+  onDeleteSelectedProjects,
   onStartPipeline,
   onStopPipeline,
   onStartBatch,
@@ -221,6 +225,34 @@ export function TopHeaderBar({
           >
             <Settings className="h-3.5 w-3.5 shrink-0 text-slate-500" />
             <span>设置</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="pipeline-toolbar-delete-selected"
+            disabled={
+              selectedProjectCount === 0 ||
+              pipeline.running ||
+              batchActive ||
+              !onDeleteSelectedProjects
+            }
+            onClick={() => onDeleteSelectedProjects?.()}
+            title={
+              pipeline.running || batchActive
+                ? '任务运行中，请先停止后再批量删除'
+                : selectedProjectCount > 0
+                  ? `批量删除已勾选的 ${selectedProjectCount} 个项目`
+                  : '请先勾选要删除的项目'
+            }
+            aria-label="批量删除所选项目"
+            className="flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-slate-200 disabled:hover:bg-white disabled:hover:text-slate-600 cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5 shrink-0" />
+            {selectedProjectCount > 0 && (
+              <span className="font-mono-tabular text-[11px] font-semibold">
+                {selectedProjectCount}
+              </span>
+            )}
           </button>
 
           {pipeline.running && !batchActive ? (

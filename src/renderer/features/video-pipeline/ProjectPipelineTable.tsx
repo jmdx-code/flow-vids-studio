@@ -95,6 +95,8 @@ export interface ProjectPipelineTableProps {
   onSelectCue: (projectId: string, cueId: string) => void;
   onPatchProject: (projectId: string, patch: VideoProjectPatch) => Promise<unknown>;
   onDeleteProject: (projectId: string) => Promise<void>;
+  onDeleteSelectedProjects?: () => void;
+  pipelineRunning?: boolean;
   onPickLocalImages: (projectId: string) => Promise<void>;
   onDropLocalImages: (projectId: string, paths: string[]) => Promise<void>;
   onOpenGoogleImagePopover: (projectId: string) => void;
@@ -1635,6 +1637,8 @@ export function ProjectPipelineTable({
   onSelectCue,
   onPatchProject,
   onDeleteProject,
+  onDeleteSelectedProjects,
+  pipelineRunning = false,
   onPickLocalImages,
   onDropLocalImages,
   onOpenGoogleImagePopover,
@@ -1666,8 +1670,12 @@ export function ProjectPipelineTable({
     [modelSpecs],
   );
 
+  const selectedCount = useMemo(
+    () => projects.filter((p) => p.selected).length,
+    [projects],
+  );
   const allSelected =
-    projects.length > 0 && projects.every((p) => p.selected);
+    projects.length > 0 && selectedCount === projects.length;
 
   const handleToggleAll = (checked: boolean) => {
     for (const p of projects) {
@@ -1685,16 +1693,34 @@ export function ProjectPipelineTable({
       <div className="min-w-[1750px]">
         {/* Sticky 6-Column Header */}
         <div className="sticky top-0 z-30 flex h-8 items-center border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
-          <div className="flex h-full w-[164px] shrink-0 items-center border-r border-slate-200 px-2.5">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap">
+          <div className="flex h-full w-[164px] shrink-0 items-center justify-between gap-1 border-r border-slate-200 px-2">
+            <label className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 whitespace-nowrap">
               <input
                 type="checkbox"
+                aria-label="全选项目"
                 checked={allSelected}
                 onChange={(e) => handleToggleAll(e.target.checked)}
-                className="h-3.5 w-3.5 accent-blue-600"
+                className="h-3.5 w-3.5 shrink-0 accent-blue-600"
               />
-              <span>素材原图与项目</span>
+              <span className="truncate">素材原图与项目</span>
             </label>
+            {selectedCount > 0 && onDeleteSelectedProjects && (
+              <button
+                type="button"
+                data-testid="pipeline-table-delete-selected"
+                disabled={pipelineRunning}
+                onClick={() => onDeleteSelectedProjects()}
+                title={
+                  pipelineRunning
+                    ? '任务运行中，请先停止后再批量删除'
+                    : `批量删除已勾选的 ${selectedCount} 个项目`
+                }
+                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded bg-red-50 px-1.5 text-[10px] font-semibold text-red-600 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              >
+                <Trash2 className="h-2.5 w-2.5 shrink-0" />
+                <span className="font-mono-tabular">删 {selectedCount}</span>
+              </button>
+            )}
           </div>
           <div className="flex h-full w-[250px] shrink-0 items-center border-r border-slate-200 px-2.5">
             口播文案 (直编辑)
