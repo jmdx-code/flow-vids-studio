@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Flow-Vids Studio Bridge",
+  "version": "1.2.17",
+  "description": "Stateless MV3 sidecar connecting Chromium Flow and Vids tabs to local Flow-Vids Studio via TabWorker & chrome.debugger CDP relay.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAugplynhbVbX5eZY/Tm0In9n8/ttS/lLYJE5+ZvFM+2QzZUOooqVq/5aOhhmkRnLaAOdDUunxvfXydBV9t0skgjEPc69B/IID4ZJurMkowg2oPgbCRdOkyxeShXYh/HUOmaA/udc7nXrpzyJmgBvqd1ggBGhgid0vr8a46JpWhK6h4Yibw4SED4amSaTYYy4HyoYVy1F8nFnVMQ7q1oOms+imx8QvLVnCNzaC3BJtR2XtMLiWG5aD8+YtXTwaMUSOtMOcThJ+KPdtkXJAnOHK5g0VRxiSal7t36UzhC3t+a+fsBQxckMr4sTtGDMKHED9GigynZHZYXOX0nMYTkvMLQIDAQAB",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "downloads",
+    "storage",
+    "alarms",
+    "scripting",
+    "tabGroups"
+  ],
+  "host_permissions": [
+    "https://flow.google.com/*",
+    "https://labs.google/*",
+    "https://docs.google.com/*",
+    "https://accounts.google.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  }
+}

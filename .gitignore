@@ -1,0 +1,15 @@
+node_modules/
+dist/
+extension-build/
+release/
+coverage/
+.vite/
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+.env*
+test-results/
+release-verify-tmp/
+PROJECT_HANDOVER_AUDIT.md
+.agents/

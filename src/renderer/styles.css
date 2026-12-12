@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+:root {
+  --studio-canvas: #F8FAFC;
+  --studio-plane: #FFFFFF;
+  --studio-subtle: #F1F5F9;
+  --studio-rule: #E2E8F0;
+  --studio-input-border: #CBD5E1;
+  --studio-darkroom: #14181F;
+  --studio-ink-primary: #0F172A;
+  --studio-ink-secondary: #475569;
+  --studio-ink-muted: #64748B;
+  --studio-accent: #2563EB;
+  --studio-accent-hover: #1D4ED8;
+  --studio-accent-wash: #EFF6FF;
+}
+
+@layer base {
+  html {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-size: 16px;
+  }
+
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--studio-canvas);
+    color: var(--studio-ink-primary);
+    font-family:
+      'Geist',
+      'PingFang SC',
+      'Segoe UI Variable Text',
+      'Microsoft YaHei UI',
+      'Noto Sans Myanmar',
+      sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+.font-mono-tabular {
+  font-family: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-myanmar {
+  font-family:
+    'Noto Sans Myanmar',
+    'Geist',
+    'PingFang SC',
+    'Segoe UI Variable Text',
+    'Microsoft YaHei UI',
+    sans-serif;
+  line-height: 1.72;
+  letter-spacing: 0.005em;
+}
+
+/* Precision low-profile scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #CBD5E1 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #CBD5E1;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #94A3B8;
+}
+
+/* Subtle pulsing status dot for active generation */
+@keyframes studioPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.animate-studio-pulse {
+  animation: studioPulse 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}

@@ -1,0 +1,72 @@
+appId: com.flowvids.studio
+productName: "Flow-Vids Studio"
+compression: maximum
+asar: true
+asarUnpack:
+  - "package.json"
+  - "**/node_modules/onnxruntime-node/**"
+  - "**/node_modules/onnxruntime-common/**"
+  - "**/node_modules/zod/**"
+  - "dist/shared/**"
+  - "dist/domain/**"
+  - "dist/infrastructure/persistence/**"
+  - "dist/infrastructure/subtitle/**"
+electronLanguages:
+  - "en-US"
+  - "zh-CN"
+directories:
+  output: release
+  buildResources: build
+files:
+  - "dist/**"
+  - "!dist/**/*.map"
+  - "build/**"
+  - "config/**"
+  - "package.json"
+  - "!release{,/**/*}"
+  - "!{.agents,src,tests,scripts,extension,extension-build}{,/**/*}"
+  - "!*.{md,ts}"
+  - "!tsconfig*.json"
+  - "!node_modules/onnxruntime-node/lib"
+  - "!node_modules/onnxruntime-node/script"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/linux"
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.{ts,cts,mts,tsx}"
+extraResources:
+  - from: "extension-build"
+    to: "extension"
+    filter:
+      - "**/*"
+      - "!**/*.map"
+win:
+  icon: build/icon.ico
+  artifactName: "Flow-Vids-Studio-${version}-win-${arch}.${ext}"
+  files:
+    - "package.json"
+    - "!release{,/**/*}"
+    - "!node_modules/onnxruntime-node/bin/napi-v6/darwin"
+    - "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64"
+  target:
+    - target: dir
+      arch:
+        - x64
+nsis:
+  unicode: true
+  artifactName: "Flow-Vids-Studio-Setup-${version}-${arch}.${ext}"
+mac:
+  icon: build/icon.png
+  category: public.app-category.video
+  artifactName: "Flow-Vids-Studio-${version}-mac-${arch}.${ext}"
+  identity: "-"
+  hardenedRuntime: false
+  files:
+    - "package.json"
+    - "!release{,/**/*}"
+    - "!node_modules/onnxruntime-node/bin/napi-v6/win32"
+    - "!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64"
+  target:
+    - target: dmg
+      arch:
+        - arm64
+dmg:
+  title: "Flow-Vids Studio ${version}"

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "platform": "win32-x64",
+  "provider": "BtbN/FFmpeg-Builds",
+  "release": "latest",
+  "directory": "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1",
+  "archiveUrl": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
+  "archiveBytes": 82795201,
+  "archiveSha256": "4be6bebed97e01479030aa21a15566a4d97c39b94b80fdc733cb22856f3991c2",
+  "license": "LGPL-3.0-or-later",
+  "encoder": "libopenh264",
+  "binarySha256": {}
+}
