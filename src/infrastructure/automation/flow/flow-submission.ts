@@ -28,7 +28,7 @@ export interface FlowSubmitResult {
   activeModelLabel?: string | null;
   activeModelCost?: number | null;
   errorCode?: string;
-  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired';
+  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | 'access_denied';
   error?: string;
 }
 
@@ -117,12 +117,33 @@ export async function submitFlowPromptAndVerify(params: {
       strictModelLock,
       requireZeroCredits,
       deferClick: true,
+      ...(input.flowManualSubmit ? { manual: true } : {}),
     },
-    { timeoutMs: 35_000, signal: input.signal },
+    { timeoutMs: 48_000, signal: input.signal },
   );
 
   let pressed = false;
-  if (submitRes?.deferClickReady) {
+  if (submitRes?.deferClickReady && input.flowManualSubmit) {
+    const prepared = submitRes;
+    currentPageUrl = prepared.url || currentPageUrl;
+    input.signal?.throwIfAborted();
+    await input.beforeSubmit?.();
+    // From this point the user may have clicked even if the bridge disconnects.
+    pressed = true;
+    try {
+      await input.onManualSubmitReady?.(activeTabId);
+      input.signal?.throwIfAborted();
+      const verified = await handle.call<FlowSubmitResult>('verifySubmitOutcome',
+        { waitMs: 90_000, allowRetry: false, requireZeroCredits },
+        { timeoutMs: 105_000, signal: input.signal });
+      submitRes = { ...prepared, ...verified, ok: verified?.ok === true, submitConfirmed: verified?.submitConfirmed };
+      if (verified?.submitNotAccepted && !verified.failoverCode && !verified.verificationRequired) {
+        submitRes.error = '手动提交未确认。请先检查 Flow 中的任务，再决定是否重跑。';
+      }
+    } catch (err) {
+      submitRes = { ...prepared, ok: false, submitNotAccepted: true, submitUncertain: true, error: String(err) };
+    }
+  } else if (submitRes?.deferClickReady) {
     const relay = new CdpSessionRelay(transport, input.clientId, activeTabId);
     const prepared = submitRes;
     currentPageUrl = prepared.url || currentPageUrl;
@@ -136,171 +157,157 @@ export async function submitFlowPromptAndVerify(params: {
       submitRes = { ...prepared, ok: false, submitNotAccepted: true, error: '生成按钮坐标不可用' };
     } else {
       try {
-        let clickDelivered = false;
         let missError: string | null = null;
+        await input.beforeSubmit?.();
         await relay.withAttached(async (session) => {
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            if (input.signal?.aborted) {
-              throw new Error('点击前生成按钮已移位或不可用');
-            }
-            let attemptMissed = false;
-            let navigatedToEdit = false;
-            await session.dispatchTrustedMouseClick(rect.cx, rect.cy, {
-              detachAfter: false,
-              resolvePoint: async (s, fallbackX, fallbackY) => {
-                const res = await s.evaluate<
-                  boolean | { ok: boolean; cx?: number; cy?: number; reason?: string }
-                >(
-                  `(async () => {
-                    const expectedRoot = ${JSON.stringify(expectedRootUrl)};
-                    const preVH = ${JSON.stringify(preAttachViewportHeight)};
-                    const minWaitMs = ${attempt === 0 ? 240 : 320};
-                    const maxWaitMs = 950;
-                    const stepMs = 40;
-                    const readBtn = () => {
-                      if (location.pathname.includes('/edit/')) return { ok: false, reason: '页面已离开项目工作区' };
-                      if (expectedRoot && location.href.split(/[?#]/)[0] !== expectedRoot) {
-                        return { ok: false, reason: '页面路由已变化' };
-                      }
-                      const btn =
-                        document.querySelector('flow-base-prompt-box button.generate-icon-button[type="submit"], button.generate-icon-button:not([type="button"])') ||
-                        document.querySelector('flow-base-prompt-box button.generate-icon-button');
-                      if (!btn || !btn.closest('flow-base-prompt-box')) return { ok: false, reason: '生成按钮不存在' };
-                      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
-                        return { ok: false, reason: '生成按钮不可用' };
-                      }
-                      const r = btn.getBoundingClientRect();
-                      if (!r || r.width <= 0 || r.height <= 0) return { ok: false, reason: '生成按钮不可见' };
-                      const cx = Math.max(4, Math.round(r.left + r.width / 2));
-                      const cy = Math.max(4, Math.round(r.top + r.height / 2));
-                      const hit = document.elementFromPoint(cx, cy)?.closest('button.generate-icon-button');
-                      if (hit !== btn) return { ok: false, reason: '生成按钮被遮挡或移位', cx, cy };
-                      return { ok: true, cx, cy, vh: Math.round(window.innerHeight) };
-                    };
-                    const start = Date.now();
-                    let last = null;
-                    let stableCount = 0;
-                    let lastResult = readBtn();
-                    while (Date.now() - start < maxWaitMs) {
-                      const cur = readBtn();
-                      lastResult = cur;
-                      if (cur.ok) {
-                        const shiftedFromPre = preVH !== null && Math.abs(cur.vh - preVH) >= 18;
-                        if (last && last.vh === cur.vh && Math.abs(last.cx - cur.cx) <= 1 && Math.abs(last.cy - cur.cy) <= 1) {
-                          stableCount += 1;
-                        } else {
-                          stableCount = 0;
-                        }
-                        last = cur;
-                        const elapsed = Date.now() - start;
-                        if ((shiftedFromPre && stableCount >= 2) || (elapsed >= minWaitMs && stableCount >= 3)) {
-                          return { ok: true, cx: cur.cx, cy: cur.cy };
-                        }
+          if (input.signal?.aborted) {
+            throw new Error('点击前生成按钮已移位或不可用');
+          }
+          await session.dispatchTrustedMouseClick(rect.cx, rect.cy, {
+            detachAfter: false,
+            resolvePoint: async (s, fallbackX, fallbackY) => {
+              const res = await s.evaluate<
+                boolean | { ok: boolean; cx?: number; cy?: number; reason?: string }
+              >(
+                `(async () => {
+                  const expectedRoot = ${JSON.stringify(expectedRootUrl)};
+                  const preVH = ${JSON.stringify(preAttachViewportHeight)};
+                  const minWaitMs = 240;
+                  const maxWaitMs = 3000;
+                  const stepMs = 40;
+                  const readBtn = () => {
+                    if (location.pathname.includes('/edit/')) return { ok: false, reason: '页面已离开项目工作区' };
+                    if (expectedRoot && location.href.split(/[?#]/)[0] !== expectedRoot) {
+                      return { ok: false, reason: '页面路由已变化' };
+                    }
+                    const btn =
+                      document.querySelector('flow-base-prompt-box button.generate-icon-button[type="submit"], button.generate-icon-button:not([type="button"])') ||
+                      document.querySelector('flow-base-prompt-box button.generate-icon-button');
+                    if (!btn || !btn.closest('flow-base-prompt-box')) return { ok: false, reason: '生成按钮不存在' };
+                    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+                      return { ok: false, reason: '生成按钮不可用' };
+                    }
+                    const r = btn.getBoundingClientRect();
+                    if (!r || r.width <= 0 || r.height <= 0) return { ok: false, reason: '生成按钮不可见' };
+                    const cx = Math.max(4, Math.round(r.left + r.width / 2));
+                    const cy = Math.max(4, Math.round(r.top + r.height / 2));
+                    const hit = document.elementFromPoint(cx, cy)?.closest('button.generate-icon-button');
+                    if (hit !== btn) return { ok: false, reason: '生成按钮被遮挡或移位', cx, cy };
+                    return { ok: true, cx, cy, vh: Math.round(window.innerHeight) };
+                  };
+                  const start = Date.now();
+                  let last = null;
+                  let stableCount = 0;
+                  let lastResult = readBtn();
+                  while (Date.now() - start < maxWaitMs) {
+                    const cur = readBtn();
+                    lastResult = cur;
+                    if (cur.ok) {
+                      const shiftedFromPre = preVH !== null && Math.abs(cur.vh - preVH) >= 18;
+                      if (last && last.vh === cur.vh && Math.abs(last.cx - cur.cx) <= 1 && Math.abs(last.cy - cur.cy) <= 1) {
+                        stableCount += 1;
                       } else {
                         stableCount = 0;
-                        last = null;
                       }
-                      await new Promise((r) => setTimeout(r, stepMs));
+                      last = cur;
+                      const elapsed = Date.now() - start;
+                      if ((shiftedFromPre && stableCount >= 2) || (elapsed >= minWaitMs && stableCount >= 3)) {
+                        return { ok: true, cx: cur.cx, cy: cur.cy };
+                      }
+                    } else {
+                      stableCount = 0;
+                      last = null;
                     }
-                    return lastResult.ok
-                      ? { ok: true, cx: lastResult.cx, cy: lastResult.cy }
-                      : { ok: false, reason: lastResult.reason || '点击前生成按钮已移位或不可用' };
-                  })()`,
-                  { awaitPromise: true, timeoutMs: 4_000 },
-                );
-                if (typeof res === 'boolean') {
-                  if (!res) throw new Error('点击前生成按钮已移位或不可用');
-                  return { x: fallbackX, y: fallbackY };
-                }
-                if (!res || !res.ok || typeof res.cx !== 'number' || typeof res.cy !== 'number') {
-                  throw new Error(res?.reason || '点击前生成按钮已移位或不可用');
-                }
-                return { x: res.cx, y: res.cy };
-              },
-              beforePress: async (s, x, y) => {
-                const hit = await s.evaluate<boolean>(
+                    await new Promise((r) => setTimeout(r, stepMs));
+                  }
+                  return { ok: false, reason: lastResult.reason || '生成按钮未持续稳定，未点击' };
+                })()`,
+                { awaitPromise: true, timeoutMs: 4_000 },
+              );
+              if (typeof res === 'boolean') {
+                if (!res) throw new Error('点击前生成按钮已移位或不可用');
+                return { x: fallbackX, y: fallbackY };
+              }
+              if (!res || !res.ok || typeof res.cx !== 'number' || typeof res.cy !== 'number') {
+                throw new Error(res?.reason || '点击前生成按钮已移位或不可用');
+              }
+              return { x: res.cx, y: res.cy };
+            },
+            beforePress: async (s, x, y) => {
+              const hit = await s.evaluate<boolean>(
+                `(() => {
+                  const btn = document.elementFromPoint(${x}, ${y})?.closest('button.generate-icon-button');
+                  const editor = btn?.closest('flow-base-prompt-box')?.querySelector('.ProseMirror[contenteditable="true"]');
+                  const readback = String(editor?.textContent || '').normalize('NFC').replace(/\\s+/g, '');
+                  const ok = Boolean(readback && readback === ${JSON.stringify(input.renderedPrompt.normalize('NFC').replace(/\s+/g, ''))} &&
+                    btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' &&
+                    btn.closest('flow-base-prompt-box') && !location.pathname.includes('/edit/') &&
+                    location.href.split(/[?#]/)[0] === ${JSON.stringify(expectedRootUrl)});
+                  if (!ok || !btn) return false;
+                  const prev = window.__fvsSubmitClickProbe;
+                  if (prev && typeof prev.cleanup === 'function') {
+                    try { prev.cleanup(); } catch {}
+                  }
+                  const state = { clicked: false, pointerDown: false, cleanup: null };
+                  const onDown = (e) => { if (e.isTrusted) state.pointerDown = true; };
+                  const onClick = (e) => { if (e.isTrusted) state.clicked = true; };
+                  btn.addEventListener('pointerdown', onDown, { capture: true });
+                  btn.addEventListener('click', onClick, { capture: true });
+                  state.cleanup = () => {
+                    btn.removeEventListener('pointerdown', onDown, { capture: true });
+                    btn.removeEventListener('click', onClick, { capture: true });
+                  };
+                  window.__fvsSubmitClickProbe = state;
+                  return true;
+                })()`,
+                { timeoutMs: 3000 },
+              );
+              if (!hit || input.signal?.aborted) throw new Error('点击前生成按钮已移位或不可用');
+              input.signal?.throwIfAborted();
+              pressed = true;
+            },
+            afterRelease: async (s) => {
+              const probe = await s
+                .evaluate<
+                  boolean | {
+                    probeInstalled?: boolean;
+                    clicked?: boolean;
+                    pointerDown?: boolean;
+                    navigatedToEdit?: boolean;
+                  }
+                >(
                   `(() => {
-                    const btn = document.elementFromPoint(${x}, ${y})?.closest('button.generate-icon-button');
-                    const ok = Boolean(btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' &&
-                      btn.closest('flow-base-prompt-box') && !location.pathname.includes('/edit/') &&
-                      location.href.split(/[?#]/)[0] === ${JSON.stringify(expectedRootUrl)});
-                    if (!ok || !btn) return false;
-                    const prev = window.__fvsSubmitClickProbe;
-                    if (prev && typeof prev.cleanup === 'function') {
-                      try { prev.cleanup(); } catch {}
+                    const p = window.__fvsSubmitClickProbe;
+                    if (!p) return { probeInstalled: false };
+                    if (typeof p.cleanup === 'function') {
+                      try { p.cleanup(); } catch {}
                     }
-                    const state = { clicked: false, pointerDown: false, cleanup: null };
-                    const onDown = (e) => { if (e.isTrusted) state.pointerDown = true; };
-                    const onClick = (e) => { if (e.isTrusted) state.clicked = true; };
-                    btn.addEventListener('pointerdown', onDown, { capture: true });
-                    btn.addEventListener('click', onClick, { capture: true });
-                    state.cleanup = () => {
-                      btn.removeEventListener('pointerdown', onDown, { capture: true });
-                      btn.removeEventListener('click', onClick, { capture: true });
+                    delete window.__fvsSubmitClickProbe;
+                    return {
+                      probeInstalled: true,
+                      clicked: Boolean(p.clicked),
+                      pointerDown: Boolean(p.pointerDown),
+                      navigatedToEdit: location.pathname.includes('/edit/'),
                     };
-                    window.__fvsSubmitClickProbe = state;
-                    return true;
                   })()`,
                   { timeoutMs: 3000 },
-                );
-                if (!hit || input.signal?.aborted) throw new Error('点击前生成按钮已移位或不可用');
-                pressed = true;
-              },
-              afterRelease: async (s) => {
-                const probe = await s
-                  .evaluate<
-                    boolean | {
-                      probeInstalled?: boolean;
-                      clicked?: boolean;
-                      pointerDown?: boolean;
-                      navigatedToEdit?: boolean;
-                    }
-                  >(
-                    `(() => {
-                      const p = window.__fvsSubmitClickProbe;
-                      if (!p) return { probeInstalled: false };
-                      if (typeof p.cleanup === 'function') {
-                        try { p.cleanup(); } catch {}
-                      }
-                      delete window.__fvsSubmitClickProbe;
-                      return {
-                        probeInstalled: true,
-                        clicked: Boolean(p.clicked),
-                        pointerDown: Boolean(p.pointerDown),
-                        navigatedToEdit: location.pathname.includes('/edit/'),
-                      };
-                    })()`,
-                    { timeoutMs: 3000 },
-                  )
-                  .catch(() => null);
-                if (
-                  probe &&
-                  typeof probe === 'object' &&
-                  probe.probeInstalled === true &&
-                  !probe.clicked &&
-                  !probe.pointerDown
-                ) {
-                  pressed = false;
-                  attemptMissed = true;
-                  navigatedToEdit = Boolean(probe.navigatedToEdit);
-                } else {
-                  clickDelivered = true;
-                }
-              },
-            });
-
-            if (clickDelivered) {
-              break;
-            }
-            if (attemptMissed) {
-              if (navigatedToEdit) {
+                )
+                .catch(() => null);
+              // A missing DOM event can also mean the button was replaced. Verify instead of clicking twice.
+              if (
+                probe &&
+                typeof probe === 'object' &&
+                probe.probeInstalled === true &&
+                probe.navigatedToEdit &&
+                !probe.clicked &&
+                !probe.pointerDown
+              ) {
+                pressed = false;
                 await session.evaluate('history.back()', { timeoutMs: 3000 }).catch(() => undefined);
                 missError = '点击提交时视口发生位移并误触视频卡片，已自动返回项目页等待重试';
-                break;
               }
-              missError = '点击提交时视口发生位移，生成按钮未收到点击事件，已安全中止（未提交）';
-            }
-          }
+            },
+          });
         });
 
         if (!pressed) {

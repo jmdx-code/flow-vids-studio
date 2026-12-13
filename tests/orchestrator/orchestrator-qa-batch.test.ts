@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { StudioEventHub } from '../../src/application/event-hub.js';
 import {
@@ -727,7 +727,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const patched = await projectService.patchSettings({
       speechQa: { maxQaRetries: 2 },
     });
-    expect(patched.speechQa.maxQaRetries).toBe(2);
+    expect(patched.speechQa.maxQaRetries).toBe(1);
     expect(patched.speechQa.enabled).toBe(true);
     expect(patched.speechQa.minSpeechCoverageRatio).toBe(0.58);
 
@@ -821,6 +821,55 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     );
     expect(vadOnly.hasVad).toBe(true);
     expect(vadOnly.alignmentConfidence).toBeNull();
+  });
+
+  it('times out a missing subtitle response and retains the merged project video', async () => {
+    const before = mockAlignHandler;
+    const project = await projectService.createProject({
+      name: 'Timed subtitle fixture', languageId: 'my', rawScript: 'မင်္ဂလာပါ', platform: 'flow',
+      modelId: 'omni_1_2_flash', autoGenerateSubtitles: true,
+    });
+    const segment = project.segments[0]!;
+    await projectService.saveProject({ ...project, status: 'done', finalVideoPath: healthyClipA,
+      finalVideoDurationMs: 8000, selected: false,
+      segments: [{ ...segment, status: 'ready', videoPath: healthyClipA, actualDurationMs: 8000 }],
+      concatAnchors: [{ startMs: 0, endMs: 8000, text: segment.segmentText,
+        segmentIndex: 0, segmentId: segment.id }] });
+    const controller = new AbortController();
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === 120_000 ? controller.signal : originalTimeout(ms));
+    try {
+      mockAlignHandler = () => { controller.abort(); return { type: 'progress', requestId: 'ignored' }; };
+      await expect(orchestrator.alignProjectSubtitles(project.id, { auto: true })).rejects.toThrow('字幕对齐超时');
+      expect(projectService.getProject(project.id)).toMatchObject({ status: 'done', finalVideoPath: healthyClipA });
+      expect(projectService.getProject(project.id)?.error).toContain('字幕未完成');
+    } finally {
+      spy.mockRestore();
+      mockAlignHandler = before;
+    }
+  });
+
+  it.each(['vad', 'align'])('releases a stuck %s analysis without a worker acknowledgement', async stage => {
+    const vad = mockVadHandler;
+    const align = mockAlignHandler;
+    let reached = false;
+    const stall = () => { reached = true; return { type: 'progress', requestId: 'unmatched' }; };
+    if (stage === 'vad') mockVadHandler = stall;
+    else mockAlignHandler = stall;
+    const controller = new AbortController();
+    try {
+      const inspection = subtitleStudioService.inspectSpeechSignals(healthyClipA, 'မင်္ဂလာပါ', 'my',
+        { signal: controller.signal, autoUseMmsVerify: true });
+      await waitForCondition(() => reached, 2000);
+      controller.abort();
+      const result = await inspection;
+      expect(result.alignmentConfidence).toBeNull();
+      expect(result.hasVad).toBe(stage === 'align');
+    } finally {
+      mockVadHandler = vad;
+      mockAlignHandler = align;
+    }
   });
 
   it('triggers bounded speech QA retry with rejected claim recording, archived clips, duration compensation, and pacing cue', async () => {
@@ -966,6 +1015,33 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const claims = await persistence.listMediaClaims('qa-worker@example.com', 'project:test-qa');
     expect(claims.find((c) => c.mediaToken === 'mid_rejected_attempt_1')?.kind).toBe('rejected');
 
+    // Reopen the persisted intermediate state as if the application stopped during a retry.
+    const isolated = await PersistenceClient.open({ dbPath: path.join(rootDir, 'retry-restart.sqlite'), inProcess: true });
+    try {
+      const restored = new ProjectService({ persistence: isolated, eventHub: new StudioEventHub(),
+        assetCacheRootDir: path.join(rootDir, 'isolated-assets') });
+      const interrupted = { ...retryEvt!.segment, status: 'claimed' as const };
+      expect(existsSync(interrupted.qaFallback!.videoPath)).toBe(true);
+      await isolated.upsertProject({ ...created, status: 'running', segments: [interrupted] });
+      await restored.initialize();
+      const recovered = restored.getProject(created.id)!;
+      expect(recovered.status).not.toBe('running');
+      expect(recovered.segments[0]).toMatchObject({
+        status: 'ready', progress: 100, speechQaStatus: 'failed', qaFallback: null,
+        videoPath: interrupted.qaFallback!.videoPath, mediaId: 'mid_rejected_attempt_1',
+        targetDurationSec: 8, error: null,
+      });
+      // A failed optional render cannot replace the first valid video with a duplicate.
+      await restored.saveProject({ ...created, segments: [interrupted] });
+      const failed = await restored.updateSegmentState(created.id, segId, seg =>
+        ({ ...seg, status: 'needs_check', error: 'duplicate', videoPath: healthyClipA }));
+      expect(failed?.segment).toMatchObject({
+        status: 'ready', speechQaStatus: 'failed', videoPath: interrupted.qaFallback!.videoPath,
+      });
+    } finally {
+      await isolated.close();
+    }
+
     // Prepare rerun resets QA state cleanly
     const rerunPrep = await projectService.prepareSegmentRerun(created.id, segId, {
       startImmediately: false,
@@ -979,7 +1055,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await ext.close();
   });
 
-  it('guards against credit shortfall before QA retry and marks needs_check when maxQaRetries is exhausted', async () => {
+  it('keeps a usable red clip on shortfall and after one unsuccessful speech retry', async () => {
     mockProbeByClient.set('cli-qa-guard', { email: 'qa-guard@example.com', creditsBalance: 29 });
     const ext = await connectMockExtension({
       port: bridgePort,
@@ -997,7 +1073,6 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const burmese30Syl =
       'ဒီနေ့ ကျွန်တော်တို့ အားလုံး အတူတကွ ပျော်ရွှင်စွာ တွေ့ဆုံခွင့် ရတဲ့အတွက် အထူးပဲ ဝမ်းမြောက်မိပါတယ် ခင်ဗျာ။';
 
-    // 1. Pre-retry credit shortfall guard: remaining creditsAfter = 5 < retry cost 30 -> immediate needs_check
     const creditProj = await projectService.createProject({
       name: 'QA Credit Shortfall Project',
       languageId: 'my',
@@ -1049,19 +1124,19 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await orchestrator.start([creditProj.id]);
     await waitForCondition(() => {
       const p = projectService.getProject(creditProj.id);
-      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'needs_check');
+      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'ready');
     });
 
     expect(creditAttempt).toBe(1);
     const afterShortfall = projectService.getProject(creditProj.id)!;
-    expect(afterShortfall.segments[0]?.status).toBe('needs_check');
+    expect(afterShortfall.segments[0]?.status).toBe('ready');
     expect(afterShortfall.segments[0]?.speechQaStatus).toBe('failed');
-    expect(afterShortfall.segments[0]?.error).toContain('积分不足');
-    expect(afterShortfall.segments[0]?.failoverNote).toBeNull();
+    expect(afterShortfall.segments[0]?.error).toBeNull();
+    expect(afterShortfall.segments[0]?.failoverNote).toContain('已保留原片');
+    expect(afterShortfall.segments[0]?.qaFallback).toBeNull();
     expect(afterShortfall.segments[0]?.videoPath).toBeTruthy();
     expect(existsSync(afterShortfall.segments[0]!.videoPath!)).toBe(true);
 
-    // 2. Exhausted maxQaRetries (1) with ample credits -> 2 attempts then needs_check
     orchestrator.ledger.updateBalance('qa-guard@example.com', 500);
     const exhaustProj = await projectService.createProject({
       name: 'QA Exhausted Project',
@@ -1095,17 +1170,16 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await orchestrator.start([exhaustProj.id]);
     await waitForCondition(() => {
       const p = projectService.getProject(exhaustProj.id);
-      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'needs_check');
+      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'ready');
     });
 
     expect(exhaustAttempt).toBe(2);
     const afterExhaust = projectService.getProject(exhaustProj.id)!;
     expect(afterExhaust.segments[0]?.qaRetryCount).toBe(1);
     expect(afterExhaust.segments[0]?.speechQaStatus).toBe('failed');
-    expect(afterExhaust.segments[0]?.error).toContain('重跑上限');
+    expect(afterExhaust.segments[0]?.error).toBeNull();
     expect(afterExhaust.segments[0]?.failoverNote).toBeNull();
 
-    // Terminal needs_check retains the final local MP4 for user preview/approval instead of deleting it
     const segOutPath = path.join(
       rootDir,
       'outputs',
@@ -1116,79 +1190,23 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     expect(afterExhaust.segments[0]?.videoPath).toBe(segOutPath);
     expect(existsSync(segOutPath)).toBe(true);
 
-    // 3. claimBrowserClipsForProject skips needs_check segments that already have a retained videoPath
     const claimSkipped = await orchestrator.claimBrowserClipsForProject(exhaustProj.id, {
       clientIds: ['cli-qa-guard'],
     });
     expect(claimSkipped.claimedCount).toBe(0);
 
-    // 4. Move the last review copy out of the active slot and preserve the QA attempt too.
+    // Keep the active file until a replacement is downloaded.
     await orchestrator.rerunSegment(exhaustProj.id, afterExhaust.segments[0]!.id, {
       startImmediately: false,
     });
-    expect(existsSync(segOutPath)).toBe(false);
-    for (const kind of ['manual', 'qa']) {
-      expect(existsSync(path.join(path.dirname(segOutPath), 'history',
-        path.basename(segOutPath, '.mp4') + '.' + kind + '.mp4'))).toBe(true);
-    }
+    expect(existsSync(segOutPath)).toBe(true);
+    const files = await readdir(path.join(path.dirname(segOutPath), 'history'));
+    expect(files.some(name => name.endsWith('.qa.mp4'))).toBe(true);
     const afterRerunPrep = projectService.getProject(exhaustProj.id)!;
     expect(afterRerunPrep.segments[0]?.status).toBe('pending');
     expect(afterRerunPrep.segments[0]?.videoPath).toBeNull();
     const rerunClaims = await persistence.listMediaClaims('qa-guard@example.com', 'project:test-qa');
-    expect(rerunClaims.find((c) => c.mediaToken === 'mid_exhaust_2')?.kind).toBe('rejected');
-
-    // 5. Approve API (`POST /api/projects/:id/segments/:segId/approve`) promotes retained needs_check -> ready
-    const approveProj = await projectService.createProject({
-      name: 'QA Approve Test Project',
-      languageId: 'my',
-      rawScript: burmese30Syl,
-      platform: 'flow',
-      modelId: 'omni_1_2_flash',
-      autoGenerateSubtitles: false,
-    });
-    flowGenerateBehavior = async (input) => {
-      const dlDir = path.join(rootDir, 'dl');
-      await mkdir(dlDir, { recursive: true });
-      const dlFile = path.join(dlDir, `approve_${input.segmentId}.mp4`);
-      await copyFile(silentClip, dlFile);
-      return {
-        ok: true,
-        email: 'qa-guard@example.com',
-        creditsBefore: 400,
-        creditsAfter: 376,
-        mediaId: 'mid_approve_keep',
-        downloadUrl: 'https://flow-content.google/video/approve_keep.mp4',
-        downloadedFilePath: dlFile,
-      };
-    };
-    await orchestrator.start([approveProj.id]);
-    await waitForCondition(() => {
-      const p = projectService.getProject(approveProj.id);
-      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'needs_check');
-    });
-    const beforeApproveSeg = projectService.getProject(approveProj.id)!.segments[0]!;
-    expect(beforeApproveSeg.videoPath).toBeTruthy();
-    expect(existsSync(beforeApproveSeg.videoPath!)).toBe(true);
-
-    const approveRes = await fetch(
-      `${baseUrl}/api/projects/${approveProj.id}/segments/${beforeApproveSeg.id}/approve`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: '{}',
-      },
-    );
-    expect(approveRes.status).toBe(200);
-    const approvedProj = (await approveRes.json()) as { status: string; segments: VideoSegment[] };
-    expect(approvedProj.segments[0]?.status).toBe('ready');
-    expect(approvedProj.segments[0]?.speechQaStatus).toBe('passed');
-    expect(approvedProj.segments[0]?.error).toBeNull();
-    expect(approvedProj.segments[0]?.failoverNote).toBeNull();
-    expect(approvedProj.status).toBe('ready');
-    await projectService.patchProject(approveProj.id, { selected: false });
+    expect(rerunClaims.find((c) => c.mediaToken === 'mid_exhaust_2')?.kind).toBe('claimed');
 
     await projectService.patchProject(creditProj.id, { selected: false });
     await projectService.patchProject(exhaustProj.id, { selected: false });
@@ -1447,7 +1465,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const burmeseLine =
       'ဒီနေ့ ကျွန်တော်တို့ အားလုံး အတူတကွ ပျော်ရွှင်စွာ တွေ့ဆုံခွင့် ရတဲ့အတွက် အထူးပဲ ဝမ်းမြောက်မိပါတယ် ခင်ဗျာ။';
 
-    // Project 1: has a pre-existing failed segment that batch must auto-reset, triggers 1 QA retry, then concats + aligns + exports SRT
+    // P1: reset a pre-existing failure, then retain a low-confidence clip.
     const p1Created = await projectService.createProject({
       name: 'Batch Healthy Project',
       languageId: 'my',
@@ -1497,7 +1515,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
       ],
     });
 
-    // Project 3: ends with needs_check (credit shortfall / exhausted) -> warning isolation must NOT stall P1/P2
+    // P3 has a red speech warning.
     const p3Created = await projectService.createProject({
       name: 'Batch NeedsCheck Project',
       languageId: 'my',
@@ -1539,27 +1557,6 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
             fallbackReason: null,
           });
           await copyFile(truncatedShortClip, dlFile);
-        } else {
-          mockVadHandler = (msg) => ({
-            type: 'vadResult',
-            requestId: msg['requestId'],
-            vadIslands: [{ startMs: 400, endMs: 6600 }],
-          });
-          mockAlignHandler = (msg) => ({
-            type: 'result',
-            requestId: msg['requestId'],
-            cues: [{ id: 'c1', index: 1, startMs: 400, endMs: 6600, text: burmeseLine, confidence: 0.92 }],
-            diagnostics: [],
-            durationMs: 8000,
-            peaks: [],
-            vadIslands: [{ startMs: 400, endMs: 6600 }],
-            previewWavPath: null,
-            elapsedMs: 5,
-            activeExecutionProvider: 'cpu',
-            executionProvider: 'cpu',
-            fallbackReason: null,
-          });
-          await copyFile(healthyClipA, dlFile);
         }
         return {
           ok: true,
@@ -1572,7 +1569,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
         };
       }
 
-      // p3 always fails QA -> exhausts maxQaRetries -> needs_check
+      // p3 remains red after a single retry and still merges.
       mockVadHandler = (msg) => ({
         type: 'vadResult',
         requestId: msg['requestId'],
@@ -1613,17 +1610,18 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const statusRes = await apiFetch<BatchWorkflowStatus>('/api/batch/status');
     expect(statusRes.status).toBe(200);
     expect(statusRes.data.phase).toBe('completed_with_warnings');
-    expect(statusRes.data.completedProjects).toBe(2);
-    expect(statusRes.data.warningProjects).toBe(2); // P2 locked warning + P3 needs_check
+    expect(statusRes.data.completedProjects).toBe(3);
+    expect(statusRes.data.warningProjects).toBe(2); // locked cues and speech warning
     expect(statusRes.data.failedProjects).toBe(0);
 
-    // P1: retried once, concatenated, aligned, and exported SRT
+    // P1 has weak alignment only. Complete it in one generation.
     const p1After = projectService.getProject(p1Created.id)!;
     expect(p1After.finalVideoPath).toBeTruthy();
     expect(existsSync(p1After.finalVideoPath!)).toBe(true);
     expect(p1After.finalSrtPath).toBeTruthy();
     expect(existsSync(p1After.finalSrtPath!)).toBe(true);
-    expect(p1After.segments[0]?.qaRetryCount).toBe(1);
+    expect(p1Attempts).toBe(1);
+    expect(p1After.segments[0]).toMatchObject({ qaRetryCount: 0, status: 'ready', speechQaStatus: 'warn' });
 
     // P2: concatenated, kept locked cues, exported SRT
     const p2After = projectService.getProject(p2Created.id)!;
@@ -1635,10 +1633,10 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const p2Srt = await readFile(p2After.finalSrtPath!, 'utf8');
     expect(p2Srt).toContain('မင်္ဂလာပါ ခင်ဗျာ။');
 
-    // P3: needs_check isolated cleanly and project status updated from 'running' to 'failed' (Bug 1 fix)
     const p3After = projectService.getProject(p3Created.id)!;
-    expect(p3After.segments.find((s) => s.id === p3SegId)?.status).toBe('needs_check');
-    expect(p3After.status).toBe('failed');
+    expect(p3After.segments.find((s) => s.id === p3SegId)).toMatchObject({ status: 'ready', speechQaStatus: 'failed', qaRetryCount: 1 });
+    expect(p3After.status).toBe('done');
+    expect(existsSync(p3After.finalVideoPath!)).toBe(true);
 
     // Snapshot reflects latest batch status
     const afterSnap = await apiFetch<StudioSnapshot>('/api/snapshot');
@@ -1809,12 +1807,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     expect(projectService.getProject(draftProj.id)?.modelId).toBe('veo_3_1_lite');
     await projectService.patchSettings({ flowPrimaryModelId: 'omni_1_2_flash' });
 
-    // 2) Bug 5 + Bug 2 + Bug 1 + Bug 4 combined flow:
-    // Segment 1: targetDurationSec = 7, attempt 1 gets 6000ms + low_alignment_confidence (no EOF cutoff) -> retries with 8s!
-    //            On attempt 2, force low_alignment_confidence again -> exhausts maxQaRetries -> needs_check
-    // Segment 2 & 3: healthy -> ready, services.flow.creditsBalance updates to 64
-    // Batch finishes -> Bug 1 sets project.status = 'partial_failed' (NOT 'running')
-    // Partial concat (seg-2 + seg-3) -> Bug 4 Page 2 handoff rawScript contains ONLY seg-2 + seg-3
+    // A cut at 6s on a 7s target compensates once, then remains mergeable.
     const partialProj = await projectService.createProject({
       name: 'Partial Live Burmese Project',
       languageId: 'my',
@@ -1857,8 +1850,8 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     const short6sClip = path.join(rootDir, 'fixtures', 'short-6s-speech.mp4');
     await generateSpeechWindowMp4(short6sClip, {
       leadingSilenceSec: 1.0,
-      toneSec: 4.5,
-      trailingSilenceSec: 0.5,
+      toneSec: 4.99,
+      trailingSilenceSec: 0.01,
       color: '#334455',
       freqHz: 440,
     });
@@ -1876,7 +1869,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
         mockVadHandler = (msg) => ({
           type: 'vadResult',
           requestId: msg['requestId'],
-          vadIslands: [{ startMs: 1000, endMs: 5500 }],
+          vadIslands: [{ startMs: 1000, endMs: 5990 }],
         });
         mockAlignHandler = (msg) => ({
           type: 'result',
@@ -1885,7 +1878,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
           diagnostics: [],
           durationMs: 6000,
           peaks: [],
-          vadIslands: [{ startMs: 1000, endMs: 5500 }],
+          vadIslands: [{ startMs: 1000, endMs: 5990 }],
           previewWavPath: null,
           elapsedMs: 5,
           activeExecutionProvider: 'cpu',
@@ -1935,13 +1928,12 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     expect(batchRes.status).toBe(200);
     await waitForCondition(() => !orchestrator.getBatchStatus().active, 25_000);
 
-    // Bug 5: 6000ms on 7s target with low_alignment_confidence must compensate retry to 8s!
+    // A genuine EOF cut may compensate once.
     expect(seg1Durations).toEqual([7, 8]);
 
-    // Bug 1: batch ended with seg-1 needs_check and seg-2/seg-3 ready -> project.status must be 'partial_failed' (NOT 'running')
     const afterBatchProj = projectService.getProject(partialProj.id)!;
-    expect(afterBatchProj.status).toBe('partial_failed');
-    expect(afterBatchProj.segments.find((s) => s.id === seg1.id)?.status).toBe('needs_check');
+    expect(afterBatchProj.status).toBe('done');
+    expect(afterBatchProj.segments[0]).toMatchObject({ status: 'ready', speechQaStatus: 'failed' });
     expect(afterBatchProj.segments.find((s) => s.id === seg2.id)?.status).toBe('ready');
     expect(afterBatchProj.segments.find((s) => s.id === seg3.id)?.status).toBe('ready');
 
@@ -1950,7 +1942,8 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     expect(liveBrowser?.creditsBalance).toBe(64);
     expect(liveBrowser?.services.flow.creditsBalance).toBe(64);
 
-    // Bug 4: partial concat + Page 2 handoff rawScript & scriptLines contain ONLY seg-2 and seg-3 (excluding seg-1)
+    // Explicitly remove one clip to exercise partial concat independently from QA.
+    await projectService.prepareSegmentRerun(partialProj.id, seg1.id, { startImmediately: false });
     const partialConcat = await orchestrator.concatProject(partialProj.id, { allowPartial: true });
     expect(partialConcat.concatAnchors?.map((a) => a.segmentId)).toEqual([seg2.id, seg3.id]);
     const handoff = await subtitleStudioService.handoffFromProject(partialConcat);
@@ -2245,9 +2238,9 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
         mockVadHandler = (msg) => ({
           type: 'vadResult',
           requestId: msg['requestId'],
-          vadIslands: [{ startMs: 3800, endMs: 7980 }],
+          vadIslands: [],
         });
-        await copyFile(truncatedShortClip, dlFile);
+        await copyFile(silentClip, dlFile);
       } else {
         mockVadHandler = (msg) => ({
           type: 'vadResult',
@@ -2450,14 +2443,15 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await orchestrator.start([proj.id]);
     await waitForCondition(() => {
       const p = projectService.getProject(proj.id);
-      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'needs_check');
+      return Boolean(p && !orchestrator.getPipelineStatus().running && p.segments[0]?.status === 'ready');
     });
 
     expect(attempts).toBe(1);
     const afterProj = projectService.getProject(proj.id)!;
-    expect(afterProj.segments[0]?.status).toBe('needs_check');
+    expect(afterProj.segments[0]?.status).toBe('ready');
     expect(afterProj.segments[0]?.speechQaStatus).toBe('failed');
-    expect(afterProj.segments[0]?.error).toContain('单账号最高可用积分不足');
+    expect(afterProj.segments[0]?.error).toBeNull();
+    expect(existsSync(afterProj.segments[0]!.videoPath!)).toBe(true);
 
     // Subtest 2: pre-existing pending + retrying segment requiring 24 credits (> single-account 14) must transition cleanly
     const projStuck = await projectService.createProject({
@@ -3248,6 +3242,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await projectService.updateSegmentState(proj.id, proj.segments[1]!.id, (s) => ({
       ...s,
       status: 'needs_check',
+      awaitingClaim: true,
       assignedClientId: 'cli-claim-reuse',
       assignedEmail: email,
       qaRetryCount: 1,
@@ -3258,6 +3253,7 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     await projectService.updateSegmentState(proj.id, proj.segments[2]!.id, (s) => ({
       ...s,
       status: 'needs_check',
+      awaitingClaim: true,
       assignedClientId: 'cli-claim-reuse',
       assignedEmail: email,
       qaRetryCount: 0,
@@ -3268,6 +3264,31 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
 
     let readPromptsCalls = 0;
     let dlSeq = 0;
+    // An unrelated ready account appears before the owner in the browser pool.
+    let unrelatedScans = 0;
+    mockProbeByClient.set('cli-unrelated', { email: 'first@example.com', flowPlanTier: 'pro', creditsBalance: 0 });
+    const unrelated = await connectMockExtension({
+      port: bridgePort, clientId: 'cli-unrelated', pageMode: 'flow', email: 'first@example.com',
+      tabId: 880, pageUrl, capabilities: ['tab-workers-v1', 'cdp-relay-v1'],
+      onCommand: async (command, payload) => {
+        if (command === 'tabs.listAll') return { tabs: [{ tabId: 880, url: pageUrl, title: 'Flow', active: true }] };
+        if (command === 'tabWorker.ensure') return { tabId: 880, url: pageUrl, workerKey: payload['workerKey'], reused: true };
+        if (command === 'tabWorker.call' && payload['method'] === 'scanVideoTiles') {
+          unrelatedScans++;
+          return { ok: true, result: { url: pageUrl, tiles: [] } };
+        }
+        if (command === 'tabWorker.call') return {
+          ok: true, result: { email: 'first@example.com', creditsBalance: 0, url: pageUrl,
+            planTier: 'pro', activeModelId: 'omni_1_2_flash', activeModelCost: 15, activeDurations: [8], probedModels: [] },
+        };
+        return {};
+      },
+    });
+    mockExtensions.push(unrelated);
+    await apiFetch('/api/browser-services/toggle', {
+      method: 'POST', body: JSON.stringify({ clientId: 'cli-unrelated', serviceId: 'flow', enabled: true }),
+    });
+    await waitForCondition(() => orchestrator.getBrowsers().some(w => w.clientId === 'cli-unrelated' && w.services.flow.status === 'ready'));
     const ext = await connectMockExtension({
       port: bridgePort,
       clientId: 'cli-claim-reuse',
@@ -3419,9 +3440,10 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
       ambiguousCount: number;
     }>(`/api/projects/${proj.id}/claim-browser-clips`, { method: 'POST' });
     expect(claimHttp.status).toBe(200);
+    expect(unrelatedScans).toBeGreaterThan(0);
     expect(readPromptsCalls).toBe(1);
     expect(claimHttp.data.claimedCount).toBe(2);
-    expect(claimHttp.data.needsCheckClaimedCount).toBe(1);
+    expect(claimHttp.data.needsCheckClaimedCount).toBe(0);
     expect(claimHttp.data.ambiguousCount).toBe(0);
 
     const updatedProj = projectService.getProject(proj.id)!;
@@ -3429,8 +3451,8 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
     expect(updatedProj.segments[1]?.status).toBe('ready');
     expect(updatedProj.segments[1]?.videoPath).toBeTruthy();
     expect(existsSync(updatedProj.segments[1]!.videoPath!)).toBe(true);
-    // seg-3 failed Speech QA on manual claim (even with qaRetryCount=0) -> retained in needs_check for preview/approval, NOT deleted!
-    expect(updatedProj.segments[2]?.status).toBe('needs_check');
+    expect(updatedProj.segments[2]?.status).toBe('ready');
+    expect(updatedProj.segments[2]?.qaRetryCount).toBe(0);
     expect(updatedProj.segments[2]?.speechQaStatus).toBe('failed');
     expect(updatedProj.segments[2]?.videoPath).toBeTruthy();
     expect(existsSync(updatedProj.segments[2]!.videoPath!)).toBe(true);
@@ -3469,6 +3491,8 @@ describe('M5: Persistence, Isolated ONNX QA, Speech QA Retry, Layer 3.5 Claim & 
 
     await projectService.patchProject(proj.id, { selected: false });
     await projectService.patchProject(failProj.id, { selected: false });
+    await unrelated.close();
+    mockProbeByClient.delete('cli-unrelated');
     mockProbeByClient.delete('cli-claim-reuse');
     mockVadHandler = prevVadHandler;
     mockAlignHandler = prevAlignHandler;

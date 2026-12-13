@@ -79,18 +79,24 @@ export class SchedulerCoordinator {
 
   private running = false;
   private stopping = false;
-  private verificationPause = false;
+  private dispatchPause: 'verification' | 'fault' | null = null;
 
   public pauseForVerification(): void {
-    if (!this.running || this.stopping || this.verificationPause) return;
-    this.verificationPause = true;
+    if (!this.running || this.stopping || this.dispatchPause) return;
+    this.dispatchPause = 'verification';
     this.clearStaggerTimer();
     this.broadcastPipelineStatus(true);
     this.triggerScheduleTick();
   }
 
   private checkDispatchAllowed(): void {
-    if (this.verificationPause) {
+    if (this.stopping) {
+      throw new ServiceHttpError(409, 'PIPELINE_STOPPING', '队列正在停止，请等待在途任务结束');
+    }
+    if (this.dispatchPause === 'fault') {
+      throw new ServiceHttpError(409, 'DISPATCH_PAUSED', '调度异常，正在等待已提交任务结束');
+    }
+    if (this.dispatchPause === 'verification') {
       throw new ServiceHttpError(409, 'VERIFICATION_REQUIRED', '安全验证已暂停派发，请等待在途任务结束后再手动恢复');
     }
   }
@@ -107,10 +113,13 @@ export class SchedulerCoordinator {
   private readonly canaryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private staggerTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly flowRestUntil = new Map<string, number>();
+  private staggerDueAt = 0;
   private lastFlowLaunchAt = 0;
   private scheduling = false;
   private scheduleQueued = false;
   private lastCooldownWaitNoticeAt = 0;
+  private stalledSince: number | null = null;
   private lastBroadcastPipelineSig = '';
 
   public constructor(deps: SchedulerCoordinatorDeps) {
@@ -166,6 +175,7 @@ export class SchedulerCoordinator {
   }
 
   public registerInFlightTask(handle: InFlightTaskHandle): void {
+    this.stalledSince = null;
     const clientSet = this.inFlightByClient.get(handle.clientId) ?? new Set<string>();
     clientSet.add(handle.segmentId);
     this.inFlightByClient.set(handle.clientId, clientSet);
@@ -173,7 +183,14 @@ export class SchedulerCoordinator {
   }
 
   public unregisterInFlightTask(segmentId: string, clientId: string): boolean {
+    if (this.inFlightBySegment.get(segmentId)?.effectivePlatform === 'flow') {
+      const seconds = this.projectService.getSettings().flowRestSeconds ?? 0;
+      if (seconds > 0) this.flowRestUntil.set(clientId, Date.now() + seconds * 1000);
+      else this.flowRestUntil.delete(clientId);
+    }
     this.inFlightBySegment.delete(segmentId);
+    // A rejected download or a missing submit callback must not strand siblings.
+    this.clearCanaryForSegment(segmentId);
     const set = this.inFlightByClient.get(clientId);
     if (set) {
       set.delete(segmentId);
@@ -241,7 +258,7 @@ export class SchedulerCoordinator {
       }
     }
 
-    const queuedSegmentIds = this.verificationPause ? [] : computeQueuedSegmentIds({
+    const queuedSegmentIds = this.dispatchPause ? [] : computeQueuedSegmentIds({
       projects,
       running: this.running,
       stopping: this.stopping,
@@ -320,37 +337,44 @@ export class SchedulerCoordinator {
         .map((p) => p.id);
     }
 
-    this.activeProjectIds = targetIds;
-    this.activeSegmentIds.clear();
-    this.running = true;
-    this.stopping = false;
-    this.startedAt = Date.now();
+    if (targetIds.length === 0) return this.getPipelineStatus();
+    // Adding a project must not strand existing jobs or broaden a single-segment rerun.
+    if (this.running) {
+      this.activeProjectIds = [...new Set([...this.activeProjectIds, ...targetIds])];
+      if (this.activeSegmentIds.size > 0) {
+        for (const project of allProjects) {
+          if (!targetIds.includes(project.id)) continue;
+          for (const segment of project.segments) this.activeSegmentIds.add(segment.id);
+        }
+      }
+    } else {
+      this.activeProjectIds = targetIds;
+      this.activeSegmentIds.clear();
+      this.stalledSince = null;
+      this.running = true;
+      this.startedAt = Date.now();
+    }
 
     for (const pid of targetIds) {
-      if (this.deps.isShutdown() || this.stopping) return this.getPipelineStatus();
+      if (this.deps.isShutdown() || !this.running || this.stopping || this.dispatchPause) return this.getPipelineStatus();
       const proj = this.projectService.getProject(pid);
       if (
         proj &&
-        proj.platform === 'flow' &&
-        proj.segments.some((s) => s.status === 'needs_check' || s.status === 'failed')
+        proj.segments.some((s) => !s.videoPath && (s.status === 'needs_check' || s.status === 'failed'))
       ) {
         await this.deps.claimBrowserClipsForProject(pid, { silent: true }).catch(() => undefined);
       }
     }
 
     for (const pid of targetIds) {
-      if (this.deps.isShutdown() || this.stopping) return this.getPipelineStatus();
+      if (this.deps.isShutdown() || !this.running || this.stopping || this.dispatchPause) return this.getPipelineStatus();
       const proj = this.projectService.getProject(pid);
-      if (proj && proj.segments.some((s) => s.status === 'pending')) {
-        await this.projectService.saveProject({
-          ...proj,
-          status: 'running',
-          error: null,
-          updatedAt: Date.now(),
-        });
+      if (proj && (proj.segments.some((s) => s.status === 'pending') ||
+          (proj.status === 'failed' && proj.segments.every(s => s.status === 'ready' && s.videoPath)))) {
+        await this.markRunning(proj);
       }
     }
-    if (this.deps.isShutdown() || this.stopping) return this.getPipelineStatus();
+    if (this.deps.isShutdown() || !this.running || this.stopping || this.dispatchPause) return this.getPipelineStatus();
 
     this.ensureWatchdog();
     this.deps.syncAllWorkersAndBroadcast();
@@ -365,7 +389,7 @@ export class SchedulerCoordinator {
       return this.getPipelineStatus();
     }
 
-    this.verificationPause = false;
+    this.dispatchPause = null;
     this.stopping = true;
     this.running = false;
     this.stopWatchdog();
@@ -391,17 +415,7 @@ export class SchedulerCoordinator {
       ]);
     }
 
-    // Reset any lingering running project statuses cleanly.
-    for (const pid of this.activeProjectIds) {
-      const proj = this.projectService.getProject(pid);
-      if (proj && proj.status === 'running') {
-        await this.projectService.saveProject({
-          ...proj,
-          status: proj.segments.length > 0 ? 'ready' : 'draft',
-          updatedAt: Date.now(),
-        });
-      }
-    }
+    await this.reconcileIdleProjects();
 
     this.stopping = false;
     this.startedAt = null;
@@ -446,6 +460,9 @@ export class SchedulerCoordinator {
     this.checkDispatchAllowed();
     const beforeRerunProj = this.projectService.getProject(projectId);
     const beforeRerunSeg = beforeRerunProj?.segments.find((s) => s.id === segmentId);
+    if (this.inFlightBySegment.has(segmentId) || (beforeRerunSeg && isSegmentActiveStatus(beforeRerunSeg.status))) {
+      throw new ServiceHttpError(409, 'SEGMENT_BUSY', '该片段正在执行，请勿重复提交');
+    }
     if (beforeRerunProj && beforeRerunSeg && beforeRerunSeg.status === 'needs_check') {
       await this.deps.rejectRetainedNeedsCheckClip?.(beforeRerunProj, beforeRerunSeg);
     }
@@ -454,6 +471,7 @@ export class SchedulerCoordinator {
     const { project } = await this.projectService.prepareSegmentRerun(projectId, segmentId, req);
 
     if (req.startImmediately !== false) {
+      this.checkDispatchAllowed();
       if (this.running && !this.stopping) {
         if (this.activeSegmentIds.size === 0) {
           const snapshotted = new Set<string>();
@@ -486,12 +504,7 @@ export class SchedulerCoordinator {
         if (!this.activeProjectIds.includes(projectId)) {
           this.activeProjectIds = [...this.activeProjectIds, projectId];
         }
-        const savedRunning = await this.projectService.saveProject({
-          ...project,
-          status: 'running',
-          error: null,
-          updatedAt: Date.now(),
-        });
+        const savedRunning = await this.markRunning(project);
         this.ensureWatchdog();
         this.deps.syncAllWorkersAndBroadcast();
         this.broadcastPipelineStatus(true);
@@ -501,16 +514,12 @@ export class SchedulerCoordinator {
 
       this.activeProjectIds = [projectId];
       this.activeSegmentIds = new Set([segmentId]);
+      this.stalledSince = null;
       this.running = true;
       this.stopping = false;
       this.startedAt = Date.now();
 
-      const savedRunning = await this.projectService.saveProject({
-        ...project,
-        status: 'running',
-        error: null,
-        updatedAt: Date.now(),
-      });
+      const savedRunning = await this.markRunning(project);
       this.ensureWatchdog();
       this.deps.syncAllWorkersAndBroadcast();
       this.broadcastPipelineStatus(true);
@@ -530,21 +539,28 @@ export class SchedulerCoordinator {
     }
 
     this.checkDispatchAllowed();
-    const beforeProj = this.projectService.getProject(projectId);
+    let beforeProj = this.projectService.getProject(projectId);
+    if (beforeProj?.segments.some(s => s.awaitingClaim)) {
+      await this.deps.claimBrowserClipsForProject(projectId, { silent: true }).catch(() => undefined);
+      beforeProj = this.projectService.getProject(projectId);
+      if (beforeProj?.segments.some(s => s.awaitingClaim)) {
+        this.eventHub.emitNotice('warn', '有片段可能已提交，已跳过批量重试。请先认领，确认没有成片后可单独重跑。');
+      }
+    }
     if (beforeProj) {
       for (const seg of beforeProj.segments) {
-        if (seg.status === 'needs_check') {
+        if (seg.status === 'needs_check' && !seg.awaitingClaim) {
           await this.deps.rejectRetainedNeedsCheckClip?.(beforeProj, seg);
         }
       }
     }
     const affectedIds = new Set<string>(
       (beforeProj?.segments ?? [])
-        .filter((s) => s.status === 'failed' || s.status === 'needs_check' || s.status === 'pending')
+        .filter((s) => !s.awaitingClaim && (s.status === 'failed' || s.status === 'needs_check' || s.status === 'pending'))
         .map((s) => s.id),
     );
 
-    const updated = await this.projectService.retryFailedSegments(projectId);
+    const updated = await this.projectService.retryFailedSegments(projectId, { preserveSubmitted: true });
     for (const seg of updated.segments) {
       if (seg.status === 'pending' || affectedIds.has(seg.id)) {
         this.deps.clearSegmentClipFingerprint(projectId, seg.id);
@@ -554,6 +570,7 @@ export class SchedulerCoordinator {
 
     const pendingIds = updated.segments.filter((s) => s.status === 'pending').map((s) => s.id);
     if (options.startImmediately !== false && pendingIds.length > 0) {
+      this.checkDispatchAllowed();
       if (this.running && !this.stopping) {
         if (!this.activeProjectIds.includes(projectId)) {
           this.activeProjectIds = [...this.activeProjectIds, projectId];
@@ -563,12 +580,7 @@ export class SchedulerCoordinator {
             this.activeSegmentIds.add(segId);
           }
         }
-        const savedRunning = await this.projectService.saveProject({
-          ...updated,
-          status: 'running',
-          error: null,
-          updatedAt: Date.now(),
-        });
+        const savedRunning = await this.markRunning(updated);
         this.ensureWatchdog();
         this.deps.syncAllWorkersAndBroadcast();
         this.broadcastPipelineStatus(true);
@@ -727,6 +739,17 @@ export class SchedulerCoordinator {
     }
   }
 
+  private wakeForNextFlowSlot(dueAt: number): void {
+    if (this.staggerTimer && this.staggerDueAt <= dueAt) return;
+    this.clearStaggerTimer();
+    this.staggerDueAt = dueAt;
+    this.staggerTimer = setTimeout(() => {
+      this.staggerTimer = null;
+      if (this.running && !this.stopping) this.triggerScheduleTick();
+    }, Math.max(100, dueAt - Date.now()));
+    this.staggerTimer.unref?.();
+  }
+
   public clearStaggerTimer(): void {
     if (this.staggerTimer !== null) {
       clearTimeout(this.staggerTimer);
@@ -742,7 +765,7 @@ export class SchedulerCoordinator {
     }
     this.scheduling = true;
     queueMicrotask(() => {
-      void this.runScheduleTick().finally(() => {
+      void this.runScheduleTick().catch(error => this.handleDispatchError(error)).finally(() => {
         this.scheduling = false;
         if (this.scheduleQueued && !this.deps.isShutdown()) {
           this.scheduleQueued = false;
@@ -803,33 +826,62 @@ export class SchedulerCoordinator {
     return 'omni_1_2_flash';
   }
 
-  private async pausePendingWork(candidates: SchedulableTask[], verification: boolean, notice?: string): Promise<void> {
-    const affectedProjectIds = new Set<string>([
-      ...this.activeProjectIds,
-      ...candidates.map((c) => c.projectId),
-    ]);
-    this.activeSegmentIds.clear();
-    this.activeProjectIds = [];
-    this.running = false;
-    this.verificationPause = false;
-    this.startedAt = null;
-    this.stopWatchdog();
-    this.clearStaggerTimer();
-    this.clearAllCanaryTimers();
-    this.activeCanaryKeys.clear();
+  private async markRunning(project: VideoProject): Promise<VideoProject> {
+    try {
+      return await this.projectService.saveProject({
+        ...project, status: 'running', error: null, updatedAt: Date.now(),
+      }, true, 'statusOnly');
+    } catch (error) {
+      await this.handleDispatchError(error);
+      throw error;
+    }
+  }
 
+  private async handleDispatchError(error: unknown): Promise<void> {
+    if (this.deps.isShutdown() || this.stopping) return;
+    const message = error instanceof Error ? error.message : String(error);
+    this.eventHub.emitNotice('error', '调度出错，已暂停派发：' + message);
+    if (!this.running) {
+      this.broadcastPipelineStatus(true);
+      this.deps.notifyBatchWaiters();
+      return;
+    }
+    this.dispatchPause ??= 'fault';
+    if (this.inFlightBySegment.size || this.deps.getPostProcessingCount()) {
+      this.ensureWatchdog();
+      this.broadcastPipelineStatus(true);
+      return;
+    }
+    try {
+      await this.pausePendingWork([], this.dispatchPause === 'verification');
+    } catch (recoveryError) {
+      // The persistence layer itself can be unavailable. Still release the visible queue.
+      this.broadcastPipelineStatus(true);
+      this.deps.notifyBatchWaiters();
+      this.eventHub.emitNotice('error', '项目状态保存失败：' + String(recoveryError));
+    }
+  }
+
+  private async reconcileIdleProjects(
+    affectedProjectIds = new Set(this.activeProjectIds),
+    verification?: boolean,
+  ): Promise<void> {
+    // Sweep orphan statuses too, including projects that were dropped by older versions.
+    for (const project of this.projectService.listProjects()) {
+      if (project.status === 'running') affectedProjectIds.add(project.id);
+    }
     for (const pid of affectedProjectIds) {
-      if (this.deps.isShutdown()) return;
+      if (this.running) return;
       const p = this.projectService.getProject(pid);
       if (!p) continue;
       const retryingSegs = p.segments.filter(
-        (s) => s.status === 'pending' && s.speechQaStatus === 'retrying',
+        (s) => (verification !== undefined || s.qaFallback) && s.status === 'pending' && s.speechQaStatus === 'retrying',
       );
       for (const retryingSeg of retryingSegs) {
         await this.projectService.updateSegmentState(
           pid,
           retryingSeg.id,
-          (cur) => ({
+          (cur) => cur.status !== 'pending' || cur.speechQaStatus !== 'retrying' ? cur : ({
             ...cur,
             status: 'needs_check',
             progress: 100,
@@ -842,7 +894,7 @@ export class SchedulerCoordinator {
           }),
           { broadcastProject: true },
         );
-        if (this.deps.isShutdown()) return;
+        if (this.running) return;
       }
       const refreshed = this.projectService.getProject(pid);
       if (refreshed && (refreshed.status === 'running' || retryingSegs.length > 0)) {
@@ -856,9 +908,31 @@ export class SchedulerCoordinator {
             ...refreshed,
             status: targetStatus,
             updatedAt: Date.now(),
-          });
+          }, true, 'statusOnly');
         }
       }
+    }
+  }
+
+  private async pausePendingWork(candidates: SchedulableTask[], verification: boolean, notice?: string): Promise<void> {
+    const affectedProjectIds = new Set<string>([
+      ...this.activeProjectIds,
+      ...candidates.map((c) => c.projectId),
+    ]);
+    this.activeSegmentIds.clear();
+    this.activeProjectIds = [];
+    this.running = false;
+    this.dispatchPause = null;
+    this.startedAt = null;
+    this.stopWatchdog();
+    this.clearStaggerTimer();
+    this.clearAllCanaryTimers();
+    this.activeCanaryKeys.clear();
+    this.stopping = true;
+    try {
+      await this.reconcileIdleProjects(affectedProjectIds, verification);
+    } finally {
+      this.stopping = false;
     }
     if (this.deps.isShutdown()) return;
     this.deps.syncAllWorkersAndBroadcast();
@@ -876,9 +950,9 @@ export class SchedulerCoordinator {
 
     // Drain already dispatched jobs without aborting downloads or moving work
     // to a different account in response to a verification challenge.
-    if (this.verificationPause) {
+    if (this.dispatchPause) {
       if (this.inFlightBySegment.size === 0 && this.deps.getPostProcessingCount() === 0) {
-        await this.pausePendingWork(candidates, true);
+        await this.pausePendingWork(candidates, this.dispatchPause === 'verification');
       }
       return;
     }
@@ -891,7 +965,7 @@ export class SchedulerCoordinator {
       // Check if any active projects need auto-finalization, or if entire pipeline is finished.
       for (const pid of this.activeProjectIds) {
         await this.deps.maybeFinalizeProject(pid);
-        if (this.deps.isShutdown() || !this.running || this.stopping || this.verificationPause) return;
+        if (this.deps.isShutdown() || !this.running || this.stopping || this.dispatchPause) return;
       }
 
       if (
@@ -899,32 +973,14 @@ export class SchedulerCoordinator {
         this.deps.getPostProcessingCount() === 0 &&
         this.buildPendingCandidates().length === 0
       ) {
-        const finishedProjectIds = [...this.activeProjectIds];
         this.activeSegmentIds.clear();
         this.activeProjectIds = [];
         this.running = false;
         this.startedAt = null;
         this.stopWatchdog();
 
-        for (const pid of finishedProjectIds) {
-          if (this.deps.isShutdown()) return;
-          const p = this.projectService.getProject(pid);
-          if (p && p.status === 'running') {
-            const targetStatus = reconcileProjectStatus(p, {
-              isProjectActivelyScheduled: false,
-              hasInFlightInProject: false,
-              isPostProcessing: this.deps.isProjectPostProcessing(pid),
-            });
-            if (p.status !== targetStatus) {
-              await this.projectService.saveProject({
-                ...p,
-                status: targetStatus,
-                updatedAt: Date.now(),
-              });
-            }
-          }
-        }
-        if (this.deps.isShutdown()) return;
+        await this.reconcileIdleProjects();
+        if (this.deps.isShutdown() || this.running) return;
         if (settings.closeTempTabsOnFinish) {
           await this.wsGateway.cleanupAllClients(true).catch(() => undefined);
         }
@@ -950,6 +1006,7 @@ export class SchedulerCoordinator {
     const claimedSegmentIds = new Set<string>();
     let browsersChanged = false;
     let anyNeedsBalanceProbe = false;
+    let waitingForSlot = false;
 
     for (const worker of allWorkersSnapshot) {
       if (worker.visualState === 'offline') continue;
@@ -1018,19 +1075,16 @@ export class SchedulerCoordinator {
         const requireZeroCredits = executionPlan ? executionPlan.requireZeroCredits : false;
         const effectiveCost = executionPlan ? executionPlan.effectiveCost : 0;
 
-        if (effectivePlatform === 'flow' && this.flowLaunchStaggerMs > 0 && this.lastFlowLaunchAt > 0) {
-          const elapsedSinceLastLaunch = Date.now() - this.lastFlowLaunchAt;
-          if (elapsedSinceLastLaunch < this.flowLaunchStaggerMs) {
-            const waitMs = Math.max(100, this.flowLaunchStaggerMs - elapsedSinceLastLaunch);
-            if (this.staggerTimer === null) {
-              this.staggerTimer = setTimeout(() => {
-                this.staggerTimer = null;
-                if (this.running && !this.stopping) {
-                  this.triggerScheduleTick();
-                }
-              }, waitMs);
-              this.staggerTimer.unref?.();
-            }
+        if (effectivePlatform === 'flow') {
+          if (settings.flowManualSubmit &&
+              [...this.inFlightBySegment.values()].some(h => h.effectivePlatform === 'flow')) continue;
+          const nowMs = Date.now();
+          const restUntil = this.flowRestUntil.get(worker.clientId) ?? 0;
+          if (restUntil <= nowMs) this.flowRestUntil.delete(worker.clientId);
+          const dueAt = Math.max(restUntil, this.lastFlowLaunchAt + this.flowLaunchStaggerMs);
+          if (dueAt > nowMs) {
+            waitingForSlot = true;
+            this.wakeForNextFlowSlot(dueAt);
             continue;
           }
         }
@@ -1062,28 +1116,33 @@ export class SchedulerCoordinator {
           const canaryKeys = this.getCanaryKeysForTask(project, task, allWorkersSnapshot);
           this.registerActiveCanary(project.id, task.segment.id, canaryKeys);
         }
-        this.deps.launchSegmentTask({
-          project,
-          segment: task.segment,
-          worker,
-          effectivePlatform,
-          effectiveModelId,
-          effectiveFallbackModelId,
-          lockedModel,
-          requireZeroCredits,
-          effectiveCost,
-          startAssetSha256: task.startAssetSha256,
-          endAssetSha256: task.endAssetSha256,
-        });
+        try {
+          this.deps.launchSegmentTask({
+            project, segment: task.segment, worker, effectivePlatform, effectiveModelId,
+            effectiveFallbackModelId, lockedModel, requireZeroCredits, effectiveCost,
+            startAssetSha256: task.startAssetSha256,
+            endAssetSha256: task.endAssetSha256,
+          });
+        } catch (error) {
+          if (!this.inFlightBySegment.has(task.segment.id)) {
+            this.ledger.release(worker.email, task.segment.id);
+            this.clearCanaryForSegment(task.segment.id);
+            worker.activeSegmentId = worker.activeProjectName = worker.activeSegmentLabel = null;
+            worker.activeStage = null;
+            worker.activeProgress = 0;
+            this.deps.syncWorkerState(worker, Date.now());
+          }
+          throw error;
+        }
       } else {
         // Update visual state silently (e.g. 'depleted_silent' or 'cooldown').
         worker.visualState = selection.workerVisualState;
         if (prevVisual !== worker.visualState) {
           browsersChanged = true;
         }
-        if (selection.needsBalanceProbe && worker.tabId !== null) {
+        if (selection.needsBalanceProbe && (worker.tabId !== null || worker.services.flow.tabId !== null)) {
           anyNeedsBalanceProbe = true;
-          void this.deps.probeWorkerAccount(worker.clientId, false);
+          void this.deps.probeWorkerAccount(worker.clientId, false).catch(() => undefined);
         }
       }
     }
@@ -1092,46 +1151,68 @@ export class SchedulerCoordinator {
       candidates.length > 0 &&
       this.inFlightBySegment.size === 0 &&
       claimedSegmentIds.size === 0 &&
-      !anyNeedsBalanceProbe &&
-      this.deps.getProbingCount() === 0 &&
-      this.staggerTimer === null
+      this.deps.getPostProcessingCount() === 0 &&
+      !waitingForSlot
     ) {
+      // A discretionary second take must never keep the queue waiting for capacity.
+      const optional = candidates.filter(({ segment }) => segment.qaFallback);
+      if (optional.length) {
+        for (const { projectId, segment } of optional) {
+          await this.projectService.updateSegmentState(projectId, segment.id, cur =>
+            cur.status === 'pending' && cur.qaFallback
+              ? { ...cur, status: 'needs_check', error: '补跑不可用，原片备份缺失', speechQaStatus: 'failed' }
+              : cur, { broadcastProject: true });
+        }
+        this.triggerScheduleTick();
+        return;
+      }
       const anyStartingService = allWorkersSnapshot.some(
         (w) =>
           w.online &&
           w.visualState !== 'offline' &&
           (w.services.flow.status === 'starting' || w.services.vids.status === 'starting'),
       );
-      if (!anyStartingService) {
-        const unblockCheck = this.analyzeUnschedulableCandidates({
-          candidates,
-          workers: allWorkersSnapshot,
-          allowVidsOverflowToFlow: settings.allowVidsOverflowToFlow,
-          overflowModelId: overflowSpec.platform === 'flow' ? overflowSpec.id : 'omni_1_2_flash',
-          overflowCost,
-          flowPolicy,
-          now,
-        });
-        if (!unblockCheck.anyRunnableIgnoringCooldown) {
-          await this.pausePendingWork(candidates, false,
-            unblockCheck.blockedByModelCompatibility
-              ? '当前无支持项目所选模型（如 Ultra 无限刷）的在线可用浏览器，流水线已自动暂停'
-              : '所有在线浏览器均无足够积分或可用服务，流水线已自动暂停',
-          );
-          return;
-        }
-        if (
-          unblockCheck.shortestCooldownMs !== null &&
-          now - this.lastCooldownWaitNoticeAt >= 60_000
-        ) {
+      const waitingForProbe = anyStartingService || anyNeedsBalanceProbe || this.deps.getProbingCount() > 0;
+      const unblockCheck = this.analyzeUnschedulableCandidates({
+        candidates,
+        workers: allWorkersSnapshot,
+        allowVidsOverflowToFlow: settings.allowVidsOverflowToFlow,
+        overflowModelId: overflowSpec.platform === 'flow' ? overflowSpec.id : 'omni_1_2_flash',
+        overflowCost,
+        flowPolicy,
+        now,
+      });
+      if (!waitingForProbe && !unblockCheck.anyRunnableIgnoringCooldown) {
+        await this.pausePendingWork(candidates, false,
+          unblockCheck.blockedByModelCompatibility
+            ? '当前无支持项目所选模型（如 Ultra 无限刷）的在线可用浏览器，流水线已自动暂停'
+            : '所有在线浏览器均无足够积分或可用服务，流水线已自动暂停',
+        );
+        return;
+      }
+      if (unblockCheck.shortestCooldownMs !== null) {
+        this.stalledSince = null;
+        if (now - this.lastCooldownWaitNoticeAt >= 60_000) {
           this.lastCooldownWaitNoticeAt = now;
           const waitSec = Math.max(1, Math.ceil(unblockCheck.shortestCooldownMs / 1000));
           this.eventHub.emitNotice(
             'warn',
-            `所有可用账号均在冷却中，约 ${waitSec} 秒后自动恢复调度`,
+            `所有可用账号均在冷却中，约 ${waitSec} 秒后自动复检，服务可用后继续调度`,
           );
         }
+      } else {
+        // Bound a stuck startup/probe or stale busy state. Real cooldowns and
+        // active downloads are tracked independently and never use this limit.
+        this.stalledSince ??= now;
+        if (now - this.stalledSince >= 75_000) {
+          await this.pausePendingWork(candidates, false, waitingForProbe
+            ? '浏览器服务或积分复检持续 75 秒未就绪，已暂停派发并保留待运行片段。请检查服务状态。'
+            : '连续 75 秒未能派发且没有在途任务，队列已暂停，请检查浏览器连接。');
+          return;
+        }
       }
+    } else {
+      this.stalledSince = null;
     }
 
     if (browsersChanged) {

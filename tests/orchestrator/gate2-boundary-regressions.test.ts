@@ -577,7 +577,7 @@ describe('Gate 2 empirical boundary regression probes', () => {
     expect(w.visualState).toBe('offline');
   });
 
-  it('SegmentExecutionCoordinator.handleSegmentFailure returns segment cleanly to pending when abortedByStop is true after stop() timeout', async () => {
+  it('SegmentExecutionCoordinator.handleSegmentFailure isolates stop, page retries, audio failures and uncertain submissions', async () => {
     const seg = makeSeg('s-stop', 'claimed', 0, 'p-stop');
     const proj = makeProj('p-stop', [seg], 'running');
     const map = new Map([[proj.id, structuredClone(proj)]]);
@@ -676,6 +676,39 @@ describe('Gate 2 empirical boundary regression probes', () => {
 
     const afterSeg = map.get('p-stop')!.segments[0]!;
     expect(afterSeg.retryCount).toBe(0);
+    expect(reloadTab).not.toHaveBeenCalled();
+
+    const failFlow = (code: string, zero = true, submitted = false) => segExec.handleSegmentFailure({
+      projectId: proj.id, segmentId: seg.id, clientId: 'c1', email: 'u@example.com',
+      result: { ok: false, email: 'u@example.com', creditsBefore: 10, creditsAfter: 10,
+        mediaId: null, downloadUrl: null, downloadedFilePath: null, alreadySubmitted: submitted,
+        errorCode: code, error: code === 'FLOW_AUDIO_GENERATION_FAILED' ? '音频生成失败' : '按钮尚未稳定，未点击' },
+      abortedByStop: false, cooldownMs: 60_000, requireZeroCredits: zero,
+    });
+    const current = () => map.get(proj.id)!.segments[0]!;
+    await failFlow('FLOW_SUBMIT_NOT_ACCEPTED');
+    await failFlow('FLOW_AUDIO_GENERATION_FAILED');
+    await failFlow('FLOW_SUBMIT_NOT_ACCEPTED');
+    expect(current()).toMatchObject({ status: 'pending', pageRetryCount: 2, audioRetryCount: 1, retryCount: 0 });
+    await failFlow('FLOW_AUDIO_GENERATION_FAILED');
+    expect(current()).toMatchObject({ status: 'failed', pageRetryCount: 2, audioRetryCount: 1, retryCount: 0 });
+    map.set(proj.id, structuredClone(proj));
+    await failFlow('FLOW_AUDIO_GENERATION_FAILED', false);
+    expect(current()).toMatchObject({ status: 'failed', audioRetryCount: 0 });
+    map.set(proj.id, structuredClone(proj));
+    await failFlow('FLOW_SUBMIT_NOT_ACCEPTED', true, true);
+    expect(current()).toMatchObject({ status: 'needs_check', awaitingClaim: true });
+    map.set(proj.id, structuredClone(proj));
+    await segExec.handleSegmentFailure({
+      projectId: proj.id, segmentId: seg.id, clientId: 'c1', email: 'u@example.com',
+      result: { ok: false, email: 'u@example.com', creditsBefore: 10, creditsAfter: 10,
+        mediaId: 'asb:original', downloadUrl: 'https://flow.google.com/asb/original=v',
+        downloadedFilePath: null, alreadySubmitted: true, error: 'Download interrupted: SERVER_FAILED' },
+      abortedByStop: false, cooldownMs: 60_000, requireZeroCredits: true,
+    });
+    expect(current()).toMatchObject({ status: 'needs_check', awaitingClaim: true, retryCount: 0,
+      mediaId: 'asb:original', sourceUrlKey: 'asb:original' });
+    expect(current().failoverNote).toContain('已生成视频');
     expect(reloadTab).not.toHaveBeenCalled();
   });
 });

@@ -554,6 +554,42 @@ describe('REAL FFmpeg concat & audio extraction integration', () => {
     expect(Math.max(...peaksRes.peaks)).toBeGreaterThan(0.5);
   });
 
+  it('keeps the previous final video when verification is interrupted', async () => {
+    if (!ffmpegReady) return;
+    const outputPath = path.join(workDir, 'preserve-existing.mp4');
+    await writeFile(outputPath, 'previous output');
+    const controller = new AbortController();
+    let verifying = false;
+    await expect(concatVideoClips({
+      clips: [clipAudioA, clipAudioB].map((filePath, segmentIndex) => ({
+        filePath, segmentIndex, segmentId: String(segmentIndex), text: 'test',
+      })),
+      outputPath, strategy: 'smart_dual', signal: controller.signal,
+      onProgress: ({ phase }) => {
+        if (phase === 'verifying') {
+          verifying = true;
+          controller.abort();
+        }
+      },
+    })).rejects.toThrow();
+    expect(verifying).toBe(true);
+    expect(await readFile(outputPath, 'utf8')).toBe('previous output');
+  });
+
+  it('honors portrait output even when every source clip is landscape and copy-compatible', async () => {
+    if (!ffmpegReady) return;
+    const outputPath = path.join(workDir, 'portrait.mp4');
+    const result = await concatVideoClips({
+      clips: [clipAudioA, clipAudioB].map((filePath, segmentIndex) => ({
+        filePath, segmentIndex, segmentId: String(segmentIndex), text: 'test',
+      })),
+      outputPath, strategy: 'smart_dual', targetAspectRatio: '9:16',
+    });
+    expect(result.finalProbe.filePath).toBe(outputPath);
+    expect(result.modeUsed).toBe('reencode');
+    expect(await probeVideoClip(outputPath)).toMatchObject({ width: 180, height: 320, hasAudio: true });
+  });
+
   it('concatenates two matching clips via Mode A lossless (-c copy) with zero leaked temp files', async () => {
     if (!ffmpegReady) return;
 

@@ -46,7 +46,8 @@ describe('M1 Shared Contracts & Domain Mitigation', () => {
     }
 
     // SpeechQaSettings validation & partial patch schema
-    expect(SpeechQaSettingsSchema.safeParse({ maxQaRetries: 3 }).success).toBe(true);
+    expect(SpeechQaSettingsSchema.parse({ maxQaRetries: 3 }).maxQaRetries).toBe(1);
+    expect(SpeechQaSettingsSchema.parse({ maxQaRetries: 0 }).maxQaRetries).toBe(0);
     expect(SpeechQaSettingsSchema.safeParse({ maxQaRetries: 4 }).success).toBe(false);
     expect(SpeechQaSettingsSchema.safeParse({ maxQaRetries: -1 }).success).toBe(false);
     expect(SpeechQaSettingsPatchSchema.safeParse({ enabled: false }).success).toBe(true);

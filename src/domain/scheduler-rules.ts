@@ -1,3 +1,4 @@
+import { VIDS_DAILY_LIMIT_RE } from '../shared/browser-prompts.js';
 import {
   planFlowTaskExecution,
   type FlowExecutionPlan,
@@ -1050,8 +1051,7 @@ const COOLDOWN_RULES: ReadonlyArray<{
 }> = [
   {
     code: 'vids_daily_limit',
-    pattern:
-      /vids[_\s-]?daily[_\s-]?limit|daily[_\s-]?(?:limit|quota)|reached\s+(?:the|your).*limit|try\s+again\s+tomorrow|已达每日上限|已达今日上限|今日生成已满|今日配额/,
+    pattern: VIDS_DAILY_LIMIT_RE,
     cooldownMultiplier: 4,
   },
   {
@@ -1071,7 +1071,7 @@ const COOLDOWN_RULES: ReadonlyArray<{
   {
     code: 'account_restricted',
     pattern:
-      /\b403\b|account[_\s-]?restricted|permission[_\s-]?denied|suspended|disabled|banned|unusual\s+activity|alarm[_\s-]?detected|captcha|checkpoint|verification[_\s-]?required|异常活动|異常活動|不尋常的活動|账号受限|风控/,
+      /\b403\b|account[_\s-]?restricted|permission[_\s-]?denied|suspended|banned|(?:account|user|login|sign[_\s-]?in)(?:[_\s-]+(?:is|was|has|been|temporarily|permanently))*[_\s-]*disabled|disabled[_\s-]+(?:account|user)|unusual\s+activity|alarm[_\s-]?detected|captcha|checkpoint|verification[_\s-]?required|异常活动|異常活動|不尋常的活動|账号受限|账号已停用|帐号已停用|风控/,
   },
 ];
 
@@ -1080,6 +1080,11 @@ const TRANSIENT_PATTERNS: ReadonlyArray<{
   pattern: RegExp;
   diagnosticMessage?: string;
 }> = [
+  {
+    code: 'vids_submit_not_ready',
+    pattern: /vids generate button (?:is (?:disabled|hidden|missing)|not found)/,
+    diagnosticMessage: 'Vids 生成按钮尚不可用，未点击提交，将按临时页面故障处理。',
+  },
   {
     code: 'duration_clamped',
     pattern: /flow[_\s-]?duration[_\s-]?clamped|duration[_\s-]?clamped/,

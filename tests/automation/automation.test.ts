@@ -31,7 +31,6 @@ import {
   buildVidsPrepareSidebarScript,
   buildVidsProbeScript,
   buildVidsSettingsScript,
-  buildVidsWaitAndSubmitScript,
   clampVidsDurationSec,
   classifyVidsHttpError,
   parseVidsQuotaMessage,
@@ -625,6 +624,12 @@ describe('FlowAutomationDriver & parsers', () => {
       normalizeFlowMediaUrlKey('https://labs.google/fx/api/trpc/media.getMediaUrlRedirect?name=foo'),
     ).toBe('https://labs.google/fx/api/trpc/media.getMediaUrlRedirect');
     expect(normalizeFlowMediaUrlKey('not-a-url')).toBeNull();
+    const shared = 'https://contribution-rt.usercontent.google.com/download';
+    const clip = normalizeFlowMediaUrlKey(shared + '?id=a&signature=private');
+    expect(clip).toMatch(/^vids:[a-f0-9]{64}$/);
+    expect(clip).toBe(normalizeFlowMediaUrlKey(shared + '?id=a&signature=private#t=1'));
+    expect(clip).not.toBe(normalizeFlowMediaUrlKey(shared + '?id=b&signature=private'));
+    expect(normalizeFlowMediaUrlKey(shared)).toBeNull();
     expect(normalizeFlowMediaUrlKey('blob:https://flow.google.com/123')).toBeNull();
   });
 
@@ -797,7 +802,6 @@ describe('VidsAutomationDriver & parsers', () => {
       buildVidsInjectPromptScript('Gentle Burmese voiceover scene'),
       buildVidsDismissPopupsScript(),
       buildVidsCheckImagePreviewScript(),
-      buildVidsWaitAndSubmitScript(),
     ];
 
     for (const script of scripts) {
@@ -840,6 +844,10 @@ describe('VidsAutomationDriver & parsers', () => {
     // 2. Default ignore-end-frame mode: only startAssetPath is uploaded, NEVER endAssetPath
     let pollCalls = 0;
     const okTransport = new MockBridgeTransport((expr) => {
+      if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
       if (expr.includes('meta[name="og-profile-acct"]')) {
         return {
           url: 'https://docs.google.com/videos/d/doc-1/edit',
@@ -867,9 +875,6 @@ describe('VidsAutomationDriver & parsers', () => {
       }
       if (expr.includes('const genIds = Array.from')) {
         return { genIds: ['old-gen-0'], videoSrcs: [], failedCount: 0 };
-      }
-      if (expr.includes('button.collapsiblePromptBoxGenerateButton')) {
-        return { ok: true };
       }
       if (expr.includes('baseGenIds')) {
         pollCalls++;
@@ -941,7 +946,11 @@ describe('VidsAutomationDriver & parsers', () => {
           documentTitle: 'Quota Test',
         };
       }
-      if (expr.includes('button.collapsiblePromptBoxGenerateButton')) {
+      if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
+      if (expr.includes('new_generation_card')) {
         setTimeout(() => {
           transportRef?.emitCdpEvent('vids-client-3', tabId, 'Network.responseReceived', {
             requestId: 'vids-429',
@@ -1009,7 +1018,11 @@ describe('VidsAutomationDriver & parsers', () => {
             documentTitle: 'Vids CDP Test',
           };
         }
-        if (expr.includes('button.collapsiblePromptBoxGenerateButton')) {
+        if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
+        if (expr.includes('new_generation_card')) {
           setTimeout(() => {
             if (transportRef) emitEvents(transportRef, tabId);
           }, 10);
@@ -1111,12 +1124,15 @@ describe('VidsAutomationDriver & parsers', () => {
       }
       if (expr.includes('isAnimate')) return { ok: true, sidebarOpen: true };
       if (expr.includes('VideoSlider')) return { ok: true };
+      if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
       if (expr.includes('promptTextAreaPromptRichTextInput')) return { ok: true };
       if (expr.includes('baseGenIds')) {
         throw new Error('WebSocket disconnected after Vids submit');
       }
       if (expr.includes('genIds')) return { genIds: [], videoSrcs: [], failedCount: 0 };
-      if (expr.includes('collapsiblePromptBoxGenerateButton')) return { ok: true };
       return { ok: true };
     });
     const vidsPostDisc = await new VidsAutomationDriver(vidsDisconnectTransport).generate({
@@ -1163,12 +1179,15 @@ describe('VidsAutomationDriver & parsers', () => {
       }
       if (expr.includes('isAnimate')) return { ok: true, sidebarOpen: true };
       if (expr.includes('VideoSlider')) return { ok: true };
+      if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
       if (expr.includes('promptTextAreaPromptRichTextInput')) return { ok: true };
       if (expr.includes('baseGenIds')) {
         return { ready: false, failed: false, errorText: null, mediaId: null, url: null };
       }
       if (expr.includes('genIds')) return { genIds: [], videoSrcs: [], failedCount: 0 };
-      if (expr.includes('collapsiblePromptBoxGenerateButton')) return { ok: true };
       return { ok: true };
     });
     const vidsTimeout = await new VidsAutomationDriver(vidsTimeoutTransport).generate({

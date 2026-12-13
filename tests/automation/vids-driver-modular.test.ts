@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -34,7 +35,6 @@ import {
   buildVidsSnapshotScript,
   buildVidsStartFrameDropPointScript,
   buildVidsUploadTriggerScript,
-  buildVidsWaitAndSubmitScript,
 } from '../../src/infrastructure/automation/vids/vids-scripts.js';
 import { executeVidsSubmitPhase } from '../../src/infrastructure/automation/vids/vids-submit-session.js';
 import * as VidsDriverBarrel from '../../src/infrastructure/automation/vids-driver.js';
@@ -197,7 +197,6 @@ describe('Vids Driver Modular Units', () => {
     expect(VidsDriverBarrel.buildVidsSettingsScript).toBe(buildVidsSettingsScript);
     expect(VidsDriverBarrel.buildVidsDismissPopupsScript).toBe(buildVidsDismissPopupsScript);
     expect(VidsDriverBarrel.buildVidsCheckImagePreviewScript).toBe(buildVidsCheckImagePreviewScript);
-    expect(VidsDriverBarrel.buildVidsWaitAndSubmitScript).toBe(buildVidsWaitAndSubmitScript);
     expect(VidsDriverBarrel.buildVidsInjectPromptScript).toBe(buildVidsInjectPromptScript);
     expect(VidsDriverBarrel.buildVidsSnapshotScript).toBe(buildVidsSnapshotScript);
     expect(VidsDriverBarrel.buildVidsPollScript).toBe(buildVidsPollScript);
@@ -277,11 +276,15 @@ describe('Vids Driver Modular Units', () => {
         method: 'Page.javascriptDialogOpening',
         params: { type: 'beforeunload', message: 'Leave?' },
       });
+      for (const type of ['confirm', 'prompt']) {
+        transport.emit('cdpEvent', {
+          clientId: 'cli-vids-mod', tabId: 55, method: 'Page.javascriptDialogOpening',
+          params: { type, message: 'Delete this project?' },
+        });
+      }
       await Promise.resolve();
       const dialogReplies = transport.cdpMethods.filter((m) => m.method === 'Page.handleJavaScriptDialog');
-      expect(dialogReplies).toHaveLength(2);
-      expect(dialogReplies[0]?.params?.['accept']).toBe(true);
-      expect(dialogReplies[1]?.params?.['accept']).toBe(false);
+      expect(dialogReplies.map(r => r.params?.['accept'])).toEqual([true, false, false, false]);
 
       // Verify 200 error body is decoded from base64 strictly on loadingFinished
       const payloadB64 = Buffer.from('{"detail":"Daily limit reached"}', 'utf8').toString('base64');
@@ -317,6 +320,114 @@ describe('Vids Driver Modular Units', () => {
     });
   });
 
+  it('checks the current aspect from the accessible label even if the pill text only has duration', async () => {
+    let label = 'Generation settings: Omni, 720p, Landscape, 3 seconds';
+    const button = {
+      isConnected: true, getAttribute: () => null,
+      getBoundingClientRect: () => ({ width: 60, height: 28, left: 10, top: 10 }),
+    };
+    const pill = { ...button, textContent: 'Omni•720p• •3s',
+      getAttribute: (key: string) => key === 'aria-label' ? label : null };
+    const doc = {
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => selector.includes('MenubuttonGenerationSettingsButton') ? [pill] : [button],
+    };
+    const inspect = new Function('document', 'return ' + buildVidsInspectSubmitButtonScript('9:16'));
+    expect(await inspect(doc)).toMatchObject({ ready: false, aspectMismatch: true });
+    label = '生成设置：Omni720p竖屏3 秒';
+    expect(await inspect(doc)).toMatchObject({ ready: true });
+  });
+
+  it('compares normalized complete prompts and ignores unrelated POSTs and sidebar thumbnails', () => {
+    const match = (actual: string) => runInNewContext(buildVidsCheckPromptTextScript('正确 文案🙂'), {
+      document: { querySelector: () => ({ innerText: actual }) },
+    }).matched;
+    expect(match('正确\n文案🙂')).toBe(true);
+    expect(match('上段 文案🙂')).toBe(false);
+    expect(match('正确 文案')).toBe(false);
+    expect(isVidsNetworkUrl('https://docs.google.com/videos/d/example/save')).toBe(false);
+    expect(isVidsNetworkUrl('https://example.googleapis.com/analytics')).toBe(false);
+    const image = { isConnected: true, currentSrc: 'https://example.org/preview.png',
+      getBoundingClientRect: () => ({ width: 140, height: 90 }), complete: true, naturalWidth: 140, naturalHeight: 90 };
+    const check = (attached: boolean) => runInNewContext(buildVidsCheckImagePreviewScript(), {
+      document: { querySelectorAll: (selector: string) => attached && selector.includes('inputPreviewItemPreview') ? [image] : [] },
+    }).previewReady;
+    expect(check(false)).toBe(false);
+    expect(check(true)).toBe(true);
+    image.complete = false;
+    expect(check(true)).toBe(false);
+  });
+
+  it('does not claim old IDs with refreshed URLs, multiple fresh cards or another accepted ID', () => {
+    const poll = (ids: string[], expected?: string) => runInNewContext(buildVidsPollScript({
+      genIds: ['old'], videoSrcs: [], failedCount: 0, acceptedGenerationId: expected,
+    }), { document: { querySelectorAll: (sel: string) => !sel.includes('[data-generation-id]') ? [] :
+      ids.map(id => ({ isConnected: true, getAttribute: () => id, querySelector: () => ({
+        currentSrc: 'https://example.org/' + id + '.mp4?refreshed=1',
+      }) })) } });
+    expect(poll(['old']).ready).toBe(false);
+    expect(poll(['function(){return a.Gp()}']).ready).toBe(false);
+    expect(poll(['a', 'b']).ready).toBe(false);
+    expect(poll(['a'], 'b').ready).toBe(false);
+    expect(poll(['a', 'b'], 'b')).toMatchObject({ ready: true, mediaId: 'b' });
+  });
+
+  it.each(['prompt', 'image', 'baseline', 'stale', 'failed-alert'])('guards the final Vids click — %s', async kind => {
+    let receipts = 0;
+    let prompts = 0;
+    let previews = 0;
+    const transport = new MockCdpTransport(expr => {
+      if (expr.includes('VERIFICATION_TEXT_RE')) return { gateDetected: null };
+      if (expr.includes('Google Vids generate button not found')) {
+        return { ready: true, visible: true, disabled: false, cx: 200, cy: 100 };
+      }
+      if (expr.includes('matched: Boolean')) {
+        return { matched: kind !== 'prompt' && (kind !== 'stale' || ++prompts === 1) };
+      }
+      if (expr.includes('previewReady: images.length')) {
+        if (++previews > 1) throw new Error('preview unavailable');
+        return { previewReady: true };
+      }
+      if (expr.includes('new_generation_card')) {
+        return { accepted: true, failed: true, errorText: 'Your video queue is full.' };
+      }
+      return { ok: true, applied: true, appliedAspectRatio: '9:16' };
+    });
+    const relay = new CdpSessionRelay(transport, 'cli-vids-mod', 55);
+    const outcome = relay.withAttached(cdp => executeVidsSubmitPhase(cdp, {
+      input: makeBaseInput(), validatedStartPath: kind === 'image' ? 'C:/test/image.png' : null,
+      focusEmulated: false, clampedDurationSec: 8,
+      takeBaseline: async () => kind === 'baseline' ? null : { genIds: [], videoSrcs: [], failedCount: 0 },
+      onSubmittedClick: () => { receipts++; },
+    }));
+    if (kind === 'failed-alert') {
+      await expect(outcome).resolves.toMatchObject({ ok: false, failoverCode: 'vids_quota_exceeded' });
+    } else {
+      await expect(outcome).rejects.toThrow(/未提交/);
+    }
+    expect(receipts).toBe(0);
+    expect(transport.cdpMethods.filter(m => m.params?.['type'] === 'mousePressed')).toHaveLength(kind === 'failed-alert' ? 1 : 0);
+  });
+
+  it('honors a verification gate that appears while a disabled Vids button is waiting', async () => {
+    let waiting = false;
+    const transport = new MockCdpTransport((expr) => {
+      if (expr.includes('VERIFICATION_TEXT_RE')) return { gateDetected: waiting ? 'verification' : null };
+      if (expr.includes('Google Vids generate button not found')) {
+        waiting = true;
+        return { ready: false, visible: true, disabled: true };
+      }
+      return { ok: true, sidebarOpen: true, applied: true, appliedDurationSec: 8, appliedAspectRatio: '9:16', matched: true };
+    });
+    const relay = new CdpSessionRelay(transport, 'cli-vids-mod', 55);
+    const result = await relay.withAttached((cdp) => executeVidsSubmitPhase(cdp, {
+      input: makeBaseInput(), validatedStartPath: null, clampedDurationSec: 8, focusEmulated: false,
+      takeBaseline: async () => ({ genIds: [], videoSrcs: [], failedCount: 0 }),
+    }));
+    expect(result).toMatchObject({ ok: false, failoverCode: 'unusual_activity' });
+    expect(transport.cdpMethods.some(m => m.method === 'Input.dispatchMouseEvent')).toBe(false);
+  });
+
   it('vids-submit-session aborts cleanly on gateDetected and executes start-frame + prompt + baseline + submit', async () => {
     // 1. Gate abort before touching sidebar
     const gateTransport = new MockCdpTransport((expr) => {
@@ -341,6 +452,7 @@ describe('Vids Driver Modular Units', () => {
     });
 
     // 2. Full submit phase with start frame fallback to native drag + prompt fallback + custom baseline
+    let promptChecks = 0;
     let previewChecks = 0;
     let submittedTimestamp = 0;
     const stages: string[] = [];
@@ -348,6 +460,7 @@ describe('Vids Driver Modular Units', () => {
       if (expr.includes('VERIFICATION_TEXT_RE')) {
         return { ok: true, dismissedCount: 0, actions: [], gateDetected: null };
       }
+      if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
       if (expr.includes('collapsiblePromptBoxContainerWithTabsExpanded')) {
         return { ok: true, sidebarOpen: true };
       }
@@ -360,22 +473,20 @@ describe('Vids Driver Modular Units', () => {
       if (expr.includes('Add image')) {
         return { clicked: true };
       }
-      if (expr.includes('inputPreviewItemPreview')) {
+      if (expr.includes('previewReady: images.length')) {
         previewChecks += 1;
         return { previewReady: previewChecks >= 2 };
       }
       if (expr.includes("document.execCommand('delete'")) {
         return { focused: true };
       }
-      if (expr.includes('hasText')) {
-        return { hasText: false };
+      if (expr.includes('matched: Boolean')) {
+        return { matched: ++promptChecks > 1 };
       }
       if (expr.includes('Google Vids prompt editor not found')) {
         return { ok: true, length: 27 };
       }
-      if (expr.includes('button.collapsiblePromptBoxGenerateButton')) {
-        return { ok: true };
-      }
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
       return {};
     });
     // Force fileChooser to fail so it falls back to native drag
@@ -434,7 +545,6 @@ describe('Vids Driver Modular Units', () => {
       buildVidsCheckImagePreviewScript(),
       buildVidsInspectSubmitButtonScript(),
       buildVidsPostClickVerifyScript({ genIds: [], failedCount: 0, alertTexts: [] }),
-      buildVidsWaitAndSubmitScript(),
       buildVidsInjectPromptScript('Test prompt'),
       buildVidsSnapshotScript(),
       buildVidsPollScript({ genIds: [], videoSrcs: [], failedCount: 0 }),
@@ -443,7 +553,7 @@ describe('Vids Driver Modular Units', () => {
       buildVidsClickAddImageScript(),
       buildVidsUploadTriggerScript(),
       buildVidsFocusAndClearPromptScript(),
-      buildVidsCheckPromptTextScript(),
+      buildVidsCheckPromptTextScript('test'),
     ];
     for (const s of scripts) {
       expect(() => new Function(`return (${s});`)).not.toThrow();
@@ -533,7 +643,8 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
     ).toBe(false);
   });
 
-  it('uploads start-frame ONLY via 素材/Add image popover (never endAssetPath) and executes trusted click + verify/retry', async () => {
+  it('uploads start-frame ONLY via 素材/Add image popover (never endAssetPath) and executes trusted click + single-press verification', async () => {
+    let receiptChecks = 0;
     let clickAttempts = 0;
     let submittedAtSeen = 0;
     const uploadTransport = new MockCdpTransport((expr) => {
@@ -555,21 +666,20 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
       if (expr.includes('flixStashPopoverCard')) {
         return true;
       }
-      if (expr.includes('inputPreviewItemPreview')) {
+      if (expr.includes('previewReady: images.length')) {
         return { previewReady: true };
       }
       if (expr.includes("document.execCommand('delete'")) {
         return { focused: true };
       }
-      if (expr.includes('hasText')) {
-        return { hasText: true };
+      if (expr.includes('matched: Boolean')) {
+        return { matched: true };
       }
-      if (expr.includes('cx:') && expr.includes('Google Vids generate button not found')) {
+      if (expr.includes('Google Vids generate button not found')) {
         return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640, width: 40, height: 40 };
       }
       if (expr.includes('new_generation_card')) {
-        // First click not accepted; retry click accepted via new generation card
-        return clickAttempts >= 2
+        return ++receiptChecks >= 15
           ? { accepted: true, failed: false, reason: 'new_generation_card' }
           : { accepted: false, failed: false };
       }
@@ -598,7 +708,7 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
       }),
     );
 
-    expect(clickAttempts).toBe(2);
+    expect(clickAttempts).toBe(1);
 
     expect(submitRes.ok).toBe(true);
     if (submitRes.ok) {
@@ -615,16 +725,12 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
     expect(uploadCmds[0]?.payload['files']).toEqual([startPng]);
     expect(JSON.stringify(uploadCmds)).not.toContain(endPng);
 
-    // dispatchTrustedMouseClick called twice (initial + 1 retry) with full mouseMoved/Pressed/Released sequence
+    // Slow acknowledgement still produces exactly one press and release.
     const mouseEvents = uploadTransport.cdpMethods.filter(
       (m) => m.method === 'Input.dispatchMouseEvent',
     );
-    expect(mouseEvents).toHaveLength(8);
+    expect(mouseEvents).toHaveLength(4);
     expect(mouseEvents.map((m) => m.params?.['type'])).toEqual([
-      'mouseMoved',
-      'mouseMoved',
-      'mousePressed',
-      'mouseReleased',
       'mouseMoved',
       'mouseMoved',
       'mousePressed',
@@ -644,7 +750,7 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
     expect(rejected.ok).toBe(false);
     expect(rejected.error).toContain('end-frame');
 
-    // Also verify VIDS_SUBMIT_NOT_ACCEPTED when button click remains unaccepted on both attempts
+    // An unconfirmed click enters recovery without a second press.
     const unacceptedTransport = new MockCdpTransport((expr) => {
       if (expr.includes('VERIFICATION_TEXT_RE')) {
         return { ok: true, dismissedCount: 0, actions: [], gateDetected: null };
@@ -658,10 +764,10 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
       if (expr.includes("document.execCommand('delete'")) {
         return { focused: true };
       }
-      if (expr.includes('hasText')) {
-        return { hasText: true };
+      if (expr.includes('matched: Boolean')) {
+        return { matched: true };
       }
-      if (expr.includes('cx:') && expr.includes('Google Vids generate button not found')) {
+      if (expr.includes('Google Vids generate button not found')) {
         return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
       }
       if (expr.includes('new_generation_card')) {
@@ -685,9 +791,10 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
     );
     expect(unacceptedOutcome).toMatchObject({
       ok: false,
-      errorCode: 'VIDS_SUBMIT_NOT_ACCEPTED',
+      errorCode: 'VIDS_SUBMIT_UNCERTAIN',
     });
     expect(onSubmittedCalled).toBe(false);
+    expect(unacceptedTransport.cdpMethods.filter(m => m.params?.['type'] === 'mousePressed')).toHaveLength(1);
   }, 15_000);
 
   it('captures delayed 429 and 403 daily-limit responses inside adaptive submitCaptureWindowMs before detaching CDP', async () => {
@@ -718,20 +825,20 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
           if (expr.includes('flixStashPopoverCard')) {
             return true;
           }
-          if (expr.includes('inputPreviewItemPreview')) {
+          if (expr.includes('previewReady: images.length')) {
             return { previewReady: true };
           }
           if (expr.includes("document.execCommand('delete'")) {
             return { focused: true };
           }
-          if (expr.includes('hasText')) {
-            return { hasText: true };
+          if (expr.includes('matched: Boolean')) {
+            return { matched: true };
           }
-          if (expr.includes('cx:') && expr.includes('Google Vids generate button not found')) {
+          if (expr.includes('Google Vids generate button not found')) {
             return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
           }
           if (expr.includes('new_generation_card')) {
-            return { accepted: true, failed: false, reason: 'button_busy_disabled' };
+            return { accepted: true, failed: false, reason: 'generation_started' };
           }
           return {};
         },
@@ -860,6 +967,40 @@ describe('Vids Redesigned DOM, Trusted Click, Settings & Adaptive Capture', () =
       expectedHttpStatus: 403,
       expectedDailyReason: true,
     });
+  });
+
+  it('does not re-attribute stale alerts or quota hints to a new Vids generation', () => {
+    let textContent = 'Your video queue is full.';
+    const evaluate = (script: string) => runInNewContext(script, { document: {
+      querySelectorAll: (sel: string) => sel.includes('[role="alert"]') ? [{ isConnected: true, textContent }] : [],
+      querySelector: () => null,
+    } });
+    const baseline = evaluate(buildVidsSnapshotScript());
+    expect(baseline.alertTexts).toEqual([textContent]);
+    const poll = buildVidsPollScript(baseline);
+    expect(evaluate(poll).failed).toBe(false);
+    for (const text of ['每日配额剩余 3 次', 'Daily limit: 3 videos', '佇列上限為 3 部短片', 'Save 429 pixels']) {
+      textContent = text;
+      expect(evaluate(poll).failed, text).toBe(false);
+      expect(parseVidsQuotaMessage(text).isQuotaExceeded).toBe(false);
+    }
+    textContent = 'Too many requests. Try again in 5 minutes.';
+    expect(evaluate(poll)).toMatchObject({ failed: true, errorText: textContent });
+    expect(evaluate(buildVidsPostClickVerifyScript(baseline))).toMatchObject({ failed: true, errorText: textContent });
+  });
+
+  it('keeps queue information benign and gives login or verification priority over secondary 429s', () => {
+    expect(parseVidsQuotaMessage('現在最多可在佇列中排入 3 部短片').isQuotaExceeded).toBe(false);
+    expect(mapVidsWorkerPollFailure({ httpStatus: 403, errorText: '没有权限' })).toMatchObject({
+      failoverCode: 'access_denied', errorCode: 'ACCESS_DENIED',
+    });
+    expect(parseVidsQuotaMessage('佇列已滿').quotaKind).toBe('rate_limit');
+    expect(parseVidsQuotaMessage('You reached your hourly limit. Try again in 15 minutes.').quotaKind).toBe('hourly');
+    expect(parseVidsQuotaMessage('已達每日上限').quotaKind).toBe('daily');
+    expect(mapVidsWorkerPollFailure({
+      httpStatus: 429, errorCode: 'VERIFICATION_REQUIRED', errorText: 'Too many requests',
+    }).failoverCode).toBe('unusual_activity');
+    expect(mapVidsWorkerPollFailure({ httpStatus: 429, errorText: '請重新登入' }).failoverCode).toBe('auth_expired');
   });
 
   it('distinguishes Vids daily limit vs transient rate limit across parser & worker failure mapping', () => {

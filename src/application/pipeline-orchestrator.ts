@@ -449,25 +449,6 @@ export class PipelineOrchestrator {
     return this.scheduler.rerunSegment(projectId, segmentId, req);
   }
 
-  public async approveSegment(projectId: string, segmentId: string): Promise<VideoProject> {
-    const pipelineStatus = this.scheduler.getPipelineStatus();
-    const isActivelyScheduled =
-      pipelineStatus.running &&
-      (pipelineStatus.activeProjectIds.length === 0 ||
-        pipelineStatus.activeProjectIds.includes(projectId));
-    const projBefore = this.projectService.getProject(projectId);
-    const hasInFlightInProject = Boolean(
-      projBefore?.segments.some((s) => this.scheduler.hasInFlightSegment(s.id)),
-    );
-    const { project, segment } = await this.projectService.approveSegment(projectId, segmentId, {
-      isProjectActivelyScheduled: isActivelyScheduled,
-      hasInFlightInProject,
-    });
-    await this.segmentExecution.registerApprovedSegmentClip(projectId, segment);
-    this.scheduler.broadcastPipelineStatus(true);
-    return project;
-  }
-
   public retryFailedSegments(
     projectId: string,
     options: { startImmediately?: boolean } = {},

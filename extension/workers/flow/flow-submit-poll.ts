@@ -4,15 +4,18 @@
  * CRITICAL: Zero `document`/`window`/`MutationObserver`/`setInterval` at top-level evaluation.
  */
 import {
+  makeCodedError,
   clickElementWithPointer,
   closestSelSafe,
   fastYield,
+  sleep,
   isDisabledButton,
   isVisibleElement,
   queryAllSafe,
   queryFirstSafe,
   waitForCondition,
 } from '../shared/dom-runtime.js';
+import { ACCESS_DENIED_RE, AUTH_ERROR_RE, GATE_ERROR_RE, generationLimitKind } from '../../../src/shared/browser-prompts.js';
 import { stripLegalFooterText } from '../shared/safety-gate.js';
 import {
   extractAsbToken,
@@ -50,6 +53,7 @@ export interface ErrorTileSnapshotEntry {
 }
 
 export interface PendingTrustedSubmitContext {
+  manual?: { clicked: boolean; dispose: () => void };
   path: string;
   videoTileCount: number;
   baselineTokenSet: Set<string>;
@@ -60,11 +64,13 @@ export interface PendingTrustedSubmitContext {
 }
 
 export type FlowWorkerErrorCode =
+  | 'FLOW_AUDIO_GENERATION_FAILED'
   | 'FLOW_TILE_LOAD_FAILED'
   | 'FLOW_GENERATION_FAILED'
   | 'UNUSUAL_ACTIVITY'
   | 'CAPTCHA_REQUIRED'
   | 'LOGIN_REQUIRED'
+  | 'ACCESS_DENIED'
   | 'POLICY_VIOLATION'
   | 'CREDITS_EXHAUSTED'
   | 'RATE_LIMITED';
@@ -75,6 +81,11 @@ let lastSubmitBaselineTileCount = 0;
 let lastSubmitBaselineContainerCount = 0;
 let lastSubmitSawInProgress = false;
 let pendingTrustedSubmitCtx: PendingTrustedSubmitContext | null = null;
+
+function clearSubmitContext(ctx: PendingTrustedSubmitContext): void {
+  ctx.manual?.dispose();
+  if (pendingTrustedSubmitCtx === ctx) pendingTrustedSubmitCtx = null;
+}
 
 function hasBaselineDomTile(el: Element): boolean {
   return Boolean(lastSubmitBaselineDomTiles && lastSubmitBaselineDomTiles.has(el));
@@ -358,18 +369,42 @@ export function extractVideoTileInfo(tile: Element, index: number): ScannedVideo
   };
 }
 
+function readFlowGate() {
+  try {
+    detectGateError();
+    return null;
+  } catch (err) {
+    const raw = err && typeof err === 'object' && 'code' in err ? err.code : null;
+    const code = raw === 'LOGIN_REQUIRED' || raw === 'ACCESS_DENIED' || raw === 'VERIFICATION_REQUIRED' ||
+      raw === 'RATE_LIMITED' || raw === 'QUOTA_FULL' ? raw : 'BUSINESS_ERROR';
+    const message = err instanceof Error ? err.message : String(err);
+    return { code, message } as const;
+  }
+}
+
+function flowGateFailure(code: string | undefined, error: string) {
+  const state = 'error' as const;
+  switch (code) {
+    case 'LOGIN_REQUIRED': return { state, error, errorCode: code, failoverCode: 'auth_expired' } as const;
+    case 'ACCESS_DENIED': return { state, error, errorCode: code, failoverCode: 'access_denied' } as const;
+    case 'VERIFICATION_REQUIRED': return { state, error, errorCode: 'UNUSUAL_ACTIVITY', failoverCode: 'unusual_activity' } as const;
+    case 'RATE_LIMITED': return { state, error, errorCode: code, failoverCode: 'rate_limited' } as const;
+    case 'QUOTA_FULL': return { state, error, errorCode: 'CREDITS_EXHAUSTED', failoverCode: 'credits_exhausted' } as const;
+    default: return { state, error, errorCode: 'FLOW_GENERATION_FAILED', failoverCode: undefined } as const;
+  }
+}
+
 export function scanVideoTiles(params?: { maxTiles?: number; scrollTop?: boolean }): {
   url: string;
   errorTileCount: number;
   gateError: boolean;
+  gateCode?: string;
+  gateMessage?: string;
   tiles: ScannedVideoTile[];
 } {
-  let gateError = false;
-  try {
-    detectGateError();
-  } catch {
-    gateError = true;
-  }
+  const gate = readFlowGate();
+  if (gate) return { url: String(location.href || ''), gateError: true, gateCode: gate.code,
+    gateMessage: gate.message, errorTileCount: 0, tiles: [] };
 
   if (params?.scrollTop === true) {
     const scroller = resolveScrollViewport();
@@ -395,7 +430,7 @@ export function scanVideoTiles(params?: { maxTiles?: number; scrollTop?: boolean
   return {
     url: String(location.href || ''),
     errorTileCount,
-    gateError,
+    gateError: false,
     tiles,
   };
 }
@@ -804,6 +839,8 @@ export function collectCurrentErrorTileEntries(): ErrorTileSnapshotEntry[] {
     const tileId =
       el.getAttribute?.('data-tile-id') ||
       el.closest?.('[data-tile-id]')?.getAttribute?.('data-tile-id') ||
+      el.getAttribute?.('data-media-id') ||
+      el.closest?.('[data-media-id]')?.getAttribute?.('data-media-id') ||
       '';
     const rect =
       typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
@@ -830,7 +867,7 @@ export function collectCurrentErrorTileEntries(): ErrorTileSnapshotEntry[] {
       ? `${Math.round(rect.left)}:${Math.round(rect.top)}:${Math.round(rect.width)}:${Math.round(rect.height)}`
       : `vidx:${idx}`;
     entries.push({
-      signature: `${info.tileId || `vidx:${idx}`}|${box}|${text}`,
+      signature: `${info.tileId || info.mediaId || `vidx:${idx}`}|${box}|${text}`,
       text,
     });
   });
@@ -853,20 +890,58 @@ export function collectVisibleAlertTexts(): string[] {
   return out;
 }
 
-export function findNewlyAppearedEntries<T extends { text: string; signature?: string }>(
+// Flow updates refund copy and action icons in place. Keep the underlying reason
+// and its multiplicity. A changed task ID or a new challenge is always actionable.
+function errorReasonKey(raw: string): string {
+  const text = raw.replace(/\s+/g, ' ').trim();
+  if (!GATE_ERROR_RE.test(text)) return text;
+  const core = text
+    .replace(/(?:我们将退还|我們將退還|退款可能|我們會退還|本次生成的费用将|we(?:['’]ll| will) refund|your (?:ai )?credits (?:will be|have been) refunded|refunds? may take)[\s\S]*$/i, '')
+    .replace(/(?:\s*(?:refresh|undo|delete_forever|retry))+\s*$/i, '').trim();
+  return classifyFlowErrorTileText(text).errorCode + '|' + core;
+}
+
+function stableErrorId(signature?: string): string {
+  const id = signature?.split('|', 1)[0]?.trim() ?? '';
+  return /^(?:v?idx):\d+$/.test(id) ? '' : id;
+}
+
+function newErrorEntries(
+  current: ErrorTileSnapshotEntry[],
+  texts: readonly string[],
+  signatures: readonly string[] = [],
+): ErrorTileSnapshotEntry[] {
+  const baseline = texts.map((text, i) => ({ key: errorReasonKey(text), id: stableErrorId(signatures[i]) }));
+  // Reserve exact identities first so an anonymous card cannot consume their match.
+  const matched = new Set<ErrorTileSnapshotEntry>();
+  for (const exact of [true, false]) {
+    for (const item of current) {
+      if (matched.has(item)) continue;
+      const id = stableErrorId(item.signature);
+      const key = errorReasonKey(item.text);
+      const index = baseline.findIndex(old => old.key === key &&
+        (exact ? Boolean(id && id === old.id) : !id || !old.id));
+      if (index < 0) continue;
+      matched.add(item);
+      baseline.splice(index, 1);
+    }
+  }
+  return current.filter(entry => !matched.has(entry));
+}
+
+function findNewlyAppearedEntries<T extends { text: string }>(
   current: ReadonlyArray<T>,
-  baselineTextsOrSigs: ReadonlyArray<string>,
-  useSignature: boolean,
+  baselineTexts: ReadonlyArray<string>,
 ): T[] {
   const remaining = new Map<string, number>();
-  for (const key of baselineTextsOrSigs) {
+  for (const key of baselineTexts) {
     const norm = String(key || '').replace(/\s+/g, ' ').trim();
     if (!norm) continue;
     remaining.set(norm, (remaining.get(norm) ?? 0) + 1);
   }
   const newly: T[] = [];
   for (const item of current) {
-    const key = (useSignature ? item.signature || item.text : item.text)
+    const key = item.text
       .replace(/\s+/g, ' ')
       .trim();
     const count = remaining.get(key) ?? 0;
@@ -879,71 +954,60 @@ export function findNewlyAppearedEntries<T extends { text: string; signature?: s
   return newly;
 }
 
+// After a refresh Flow can remount the composer or leave its backdrop fading
+// after the model menu closes. Never press based on a single layout sample.
 export async function ensureUnobscuredSubmitButton(
-  fallbackBtn: HTMLButtonElement,
-): Promise<{
-  btn: HTMLButtonElement;
-  rect: { cx: number; cy: number; width: number; height: number } | null;
-}> {
-  await closeSettingsOverlayAndWait(2000);
-  let candidate = findSubmitButtonElement() ?? fallbackBtn;
-  try {
-    if (typeof candidate.scrollIntoView === 'function') {
-      candidate.scrollIntoView({ block: 'center', inline: 'center' });
+  path: string, timeoutMs = 6_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  let prior: { btn: HTMLButtonElement; cx: number; cy: number; since: number } | undefined;
+  let scrolled: HTMLButtonElement | undefined;
+  let reason = '生成按钮尚未就绪';
+  let dismissed = false;
+  await closeSettingsOverlayAndWait(1800);
+  do {
+    detectGateError();
+    if (location.pathname !== path || isProjectSubpage()) {
+      return { ok: false as const, reason: '页面已离开原工作区' };
     }
-  } catch {
-    // Ignore scrollIntoView errors in mocked hosts
-  }
-  const readCenterRect = (el: HTMLButtonElement) => {
-    if (typeof el.getBoundingClientRect !== 'function') return null;
-    const r = el.getBoundingClientRect();
-    if (!r || r.width <= 0 || r.height <= 0) return null;
-    return {
-      cx: Math.max(4, Math.round(r.left + r.width / 2)),
-      cy: Math.max(4, Math.round(r.top + r.height / 2)),
-      width: Math.round(r.width),
-      height: Math.round(r.height),
-    };
-  };
-  let rect = readCenterRect(candidate);
-  if (rect && typeof document.elementFromPoint === 'function') {
-    try {
-      const hit = document.elementFromPoint(rect.cx, rect.cy);
-      if (
-        hit &&
-        hit !== candidate &&
-        !(typeof candidate.contains === 'function' && candidate.contains(hit)) &&
-        !(typeof hit.contains === 'function' && hit.contains(candidate))
-      ) {
-        const hitBlocked = Boolean(
-          hit.classList?.contains('cdk-overlay-backdrop') ||
-            (typeof hit.closest === 'function' &&
-              hit.closest('.cdk-overlay-pane, [role="dialog"], mat-dialog-container')),
-        );
-        if (hitBlocked) {
-          await closeSettingsOverlayAndWait(1500);
+    const btn = findSubmitButtonElement();
+    let valid = false;
+    if (!btn || btn.isConnected === false || !isVisibleElement(btn)) {
+      reason = '生成按钮未显示';
+    } else if (isDisabledButton(btn)) {
+      reason = '生成按钮暂不可用';
+    } else {
+      if (scrolled !== btn) {
+        scrolled = btn;
+        btn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      }
+      const r = btn.getBoundingClientRect();
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : btn;
+      if (cx <= 0 || cy <= 0 || !hit || (hit !== btn && !btn.contains?.(hit))) {
+        reason = hit ? '生成按钮仍被其他元素遮挡' : '生成按钮不在可点击区域';
+        if (!dismissed && hit && (hit.classList?.contains('cdk-overlay-backdrop') ||
+            closestSelSafe(hit, '.cdk-overlay-pane, [role="dialog"], mat-dialog-container'))) {
+          dismissed = true;
+          await closeSettingsOverlayAndWait(1000);
           await dismissFlowBenignPopups({ closeTransientOverlays: true, maxPasses: 2 });
-          candidate = findSubmitButtonElement() ?? candidate;
-          try {
-            if (typeof candidate.scrollIntoView === 'function') {
-              candidate.scrollIntoView({ block: 'center', inline: 'center' });
-            }
-          } catch {
-            // ignore
-          }
-          rect = readCenterRect(candidate);
+        }
+      } else {
+        valid = true;
+        reason = '生成按钮位置尚未稳定';
+        if (prior?.btn !== btn || Math.abs(prior.cx - cx) > 1 || Math.abs(prior.cy - cy) > 1) {
+          prior = { btn, cx, cy, since: Date.now() };
+        } else if (Date.now() - prior.since >= 160) {
+          return { ok: true as const, btn, rect: { cx, cy, width: Math.round(r.width), height: Math.round(r.height) } };
         }
       }
-    } catch {
-      // Ignore elementFromPoint errors in synthetic DOMs
     }
-  }
-  if (rect && typeof document.elementFromPoint === 'function') {
-    const hit = document.elementFromPoint(rect.cx, rect.cy);
-    if (!hit || (hit !== candidate && !candidate.contains(hit))) rect = null;
-  }
-  if (isDisabledButton(candidate) || !isVisibleElement(candidate)) rect = null;
-  return { btn: candidate, rect };
+    if (!valid) prior = undefined;
+    await sleep(85);
+  } while (Date.now() < deadline);
+  detectGateError();
+  return { ok: false as const, reason };
 }
 
 type SubmitAcceptanceOutcome =
@@ -951,6 +1015,7 @@ type SubmitAcceptanceOutcome =
   | { kind: 'modal' }
   | { kind: 'accepted' }
   | { kind: 'verification'; text?: string }
+  | { kind: 'gate'; code: string | undefined; text: string }
   | { kind: 'error_or_alert'; text: string };
 
 function detectSubmitAcceptanceFromContext(
@@ -961,11 +1026,10 @@ function detectSubmitAcceptanceFromContext(
     return null;
   }
   const alerts = findNewlyAppearedEntries(
-    collectVisibleAlertTexts().map(text => ({ text })), ctx.baselineAlertTexts, false,
+    collectVisibleAlertTexts().map(text => ({ text })), ctx.baselineAlertTexts,
   );
-  const errors = findNewlyAppearedEntries(
-    collectCurrentErrorTileEntries(), ctx.baselineErrEntries.map(e => e.text), false,
-  );
+  const errors = newErrorEntries(collectCurrentErrorTileEntries(),
+    ctx.baselineErrEntries.map(e => e.text), ctx.baselineErrEntries.map(e => e.signature));
   const verificationHit = [...alerts, ...errors].find(
     (e) => classifyFlowErrorTileText(e.text).failoverCode === 'unusual_activity',
   );
@@ -975,6 +1039,8 @@ function detectSubmitAcceptanceFromContext(
   const curContainers = queryAllSafe(document, 'flow-grid-tile-container').length;
   const curDomTiles = queryAllSafe(document, 'flow-video-tile');
   const quickScan = scanVideoTiles({ maxTiles: 16, scrollTop: false });
+  if (quickScan.gateError) return { kind: 'gate', code: quickScan.gateCode, text: quickScan.gateMessage || 'Flow 页面受限' };
+  if (ctx.manual && !ctx.manual.clicked) return null;
   const curPendingContainers = countPendingGridContainers();
 
   // Virtualized Flow grids (35+ rendered tiles) cap container/video-tile counts and
@@ -1045,6 +1111,7 @@ export async function fillPromptAndSubmit(params: {
   strictModelLock?: boolean;
   requireZeroCredits?: boolean;
   deferClick?: boolean;
+  manual?: boolean;
 }): Promise<{
   ok: boolean;
   url?: string;
@@ -1068,7 +1135,7 @@ export async function fillPromptAndSubmit(params: {
   activeModelLabel?: string | null;
   activeModelCost?: number | null;
   errorCode?: FlowWorkerErrorCode;
-  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired';
+  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | 'access_denied';
   error?: string;
 }> {
   detectGateError();
@@ -1076,11 +1143,13 @@ export async function fillPromptAndSubmit(params: {
     await dismissFlowBenignPopups({ closeTransientOverlays: false, maxPasses: 4 });
   }
   const prompt = String(params?.prompt ?? '');
-  const editor =
+  const getEditor = () =>
     (document.querySelector('flow-base-prompt-box .ProseMirror[contenteditable="true"]') as HTMLElement | null) ||
     (document.querySelector('.ProseMirror[contenteditable="true"]') as HTMLElement | null);
+  const editor = getEditor() ?? await waitForCondition(getEditor, 3000);
   if (!editor) {
-    return { ok: false, error: 'Flow ProseMirror prompt editor not found' };
+    detectGateError();
+    return { ok: false, submitNotAccepted: true, error: 'Flow 输入区未就绪，未点击' };
   }
 
   const targetNorm = prompt.normalize('NFC').trim();
@@ -1172,7 +1241,8 @@ export async function fillPromptAndSubmit(params: {
   }
 
   if (!readyBtn) {
-    return { ok: false, error: 'Flow generate submit button not ready' };
+    detectGateError();
+    return { ok: false, submitNotAccepted: true, error: 'Flow 生成按钮未就绪，未点击' };
   }
 
   if (params?.strictModelLock || params?.requireZeroCredits) {
@@ -1194,9 +1264,11 @@ export async function fillPromptAndSubmit(params: {
     }
   }
 
-  scanVideoTiles({ maxTiles: 36, scrollTop: true });
+  const firstScan = scanVideoTiles({ maxTiles: 36, scrollTop: true });
+  if (firstScan.gateError) throw makeCodedError(firstScan.gateCode || 'BUSINESS_ERROR', firstScan.gateMessage || 'Flow 页面受限');
   await fastYield();
   const baselineScan = scanVideoTiles({ maxTiles: 36, scrollTop: true });
+  if (baselineScan.gateError) throw makeCodedError(baselineScan.gateCode || 'BUSINESS_ERROR', baselineScan.gateMessage || 'Flow 页面受限');
   const baselineDomSet =
     typeof WeakSet === 'function' ? new WeakSet<Element>() : new Set<Element>();
   const baselineInProgressDomSet =
@@ -1249,12 +1321,31 @@ export async function fillPromptAndSubmit(params: {
     baselineAlertTexts,
   };
 
-  const measured = await ensureUnobscuredSubmitButton(readyBtn);
-
-  if (!measured.rect || isProjectSubpage() || location.pathname !== submitCtx.path) {
-    return { ok: false, submitNotAccepted: true, error: '生成按钮被遮挡、发生位移或已离开工作区，未点击' };
+  const measured = await ensureUnobscuredSubmitButton(submitCtx.path);
+  if (!measured.ok) {
+    return { ok: false, submitNotAccepted: true, error: measured.reason + '，未点击' };
   }
+  const currentEditor = getEditor();
+  const readback = String(currentEditor?.textContent || '').normalize('NFC').replace(/\s+/g, '');
+  if (!readback || readback !== targetNorm.replace(/\s+/g, '')) {
+    return { ok: false, submitNotAccepted: true, error: 'Flow 文案回读不一致，未提交' };
+  }
+  if (pendingTrustedSubmitCtx) clearSubmitContext(pendingTrustedSubmitCtx);
   pendingTrustedSubmitCtx = submitCtx;
+  if (params.manual) {
+    // Require a user click on the prepared control as well as a new platform receipt.
+    const button = measured.btn;
+    const abort = new AbortController();
+    const cleanup = setTimeout(() => clearSubmitContext(submitCtx), 110_000);
+    const manual = {
+      clicked: false,
+      dispose: () => { abort.abort(); clearTimeout(cleanup); },
+    };
+    submitCtx.manual = manual;
+    button.addEventListener('click', e => {
+      if (e.isTrusted && location.pathname === submitCtx.path) manual.clicked = true;
+    }, { capture: true, signal: abort.signal });
+  }
   const viewportHeight =
     typeof window !== 'undefined' && typeof window.innerHeight === 'number' && Number.isFinite(window.innerHeight)
       ? Math.round(window.innerHeight)
@@ -1269,7 +1360,7 @@ export async function fillPromptAndSubmit(params: {
     baselineErrorTexts: baselineErrEntries.map((e) => e.text),
     baselineAlertTexts,
   };
-  if (params?.deferClick === true) {
+  if (params?.deferClick === true || params.manual) {
     return { ...baseline, ok: true, deferClickReady: true, submitRect: measured.rect, viewportHeight };
   }
   clickElementWithPointer(measured.btn);
@@ -1289,7 +1380,7 @@ export async function verifySubmitOutcome(params?: {
   submitNotAccepted?: boolean;
   submitUncertain?: boolean;
   errorCode?: FlowWorkerErrorCode;
-  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired';
+  failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | 'access_denied';
   error?: string;
 }> {
   const ctx = pendingTrustedSubmitCtx;
@@ -1308,6 +1399,7 @@ export async function verifySubmitOutcome(params?: {
   let outcome = await waitForCondition(
     () => detectSubmitAcceptanceFromContext(ctx, { ignoreLowCreditBanner }),
     waitMs,
+    { intervalMs: ctx.manual ? 500 : 120 },
   );
 
   const verifyCreditWarning = ignoreLowCreditBanner
@@ -1315,11 +1407,11 @@ export async function verifySubmitOutcome(params?: {
     : hasInsufficientCreditsWarningVisible();
 
   if (
-    outcome?.kind !== 'verification' &&
+    outcome?.kind !== 'verification' && outcome?.kind !== 'gate' &&
     outcome?.kind !== 'accepted' &&
     (outcome?.kind === 'insufficient_credits' || verifyCreditWarning)
   ) {
-    pendingTrustedSubmitCtx = null;
+    clearSubmitContext(ctx);
     return {
       ok: false,
       insufficientCredits: true,
@@ -1341,7 +1433,11 @@ export async function verifySubmitOutcome(params?: {
   }
 
   if (outcome?.kind !== 'accepted') {
-    pendingTrustedSubmitCtx = null;
+    clearSubmitContext(ctx);
+    if (outcome?.kind === 'gate') {
+      const { errorCode, failoverCode, error } = flowGateFailure(outcome.code, outcome.text);
+      return { ok: false, submitNotAccepted: true, submitUncertain: true, errorCode, failoverCode, error };
+    }
     if (outcome?.kind === 'verification') {
       return { ok: false, verificationRequired: true, error: outcome.text || 'Flow 提示异常活动或安全验证，请在浏览器中检查' };
     }
@@ -1364,7 +1460,7 @@ export async function verifySubmitOutcome(params?: {
     };
   }
 
-  pendingTrustedSubmitCtx = null;
+  clearSubmitContext(ctx);
   return {
     ok: true,
     submitConfirmed: true,
@@ -1373,16 +1469,12 @@ export async function verifySubmitOutcome(params?: {
 }
 
 export function classifyFlowErrorTileText(rawText: string): {
-  failoverCode: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | undefined;
+  failoverCode: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | 'access_denied' | undefined;
   errorCode: FlowWorkerErrorCode;
   message: string;
 } {
   const clean = stripLegalFooterText(rawText).replace(/\s+/g, ' ').trim() || 'Flow generation failed';
-  if (
-    /sign\s+in\s+again|session\s+expired|not\s+signed\s+in|authentication\s+required|accounts\.google\.com|登录已过期|登入已過期|请重新登录|請重新登入/i.test(
-      clean,
-    )
-  ) {
+  if (AUTH_ERROR_RE.test(clean) || /accounts\.google\.com/i.test(clean)) {
     return { failoverCode: 'auth_expired', errorCode: 'LOGIN_REQUIRED', message: clean };
   }
   if (
@@ -1392,7 +1484,7 @@ export function classifyFlowErrorTileText(rawText: string): {
   ) {
     return { failoverCode: 'unusual_activity', errorCode: 'CAPTCHA_REQUIRED', message: clean };
   }
-  if (/unusual\s+activity|unusual\s+traffic|suspicious\s+activity|异常活动|異常活動|不尋常的活動/i.test(clean)) {
+  if (GATE_ERROR_RE.test(clean)) {
     return { failoverCode: 'unusual_activity', errorCode: 'UNUSUAL_ACTIVITY', message: clean };
   }
   if (/policy\s+violation|violat(?:es|ed)|unsafe|prohibited|content\s+policy|违反.*政策|違反.*政策|不符合.*政策/i.test(clean)) {
@@ -1401,7 +1493,10 @@ export function classifyFlowErrorTileText(rawText: string): {
   if (/insufficient\s+credits|not\s+enough\s+credits|out\s+of\s+credits|积分不足|積分不足|點數不足|点数不足/i.test(clean)) {
     return { failoverCode: 'credits_exhausted', errorCode: 'CREDITS_EXHAUSTED', message: clean };
   }
-  if (/rate\s*limit|too\s+many\s+requests|\b429\b|請求過於頻繁|请求过于频繁/i.test(clean)) {
+  if (ACCESS_DENIED_RE.test(clean)) {
+    return { failoverCode: 'access_denied', errorCode: 'ACCESS_DENIED', message: clean };
+  }
+  if (generationLimitKind(clean)) {
     return { failoverCode: 'rate_limited', errorCode: 'RATE_LIMITED', message: clean };
   }
   if (
@@ -1443,7 +1538,7 @@ export async function pollGenerationStatus(params: {
     }
   | {
       state: 'error';
-      failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired';
+      failoverCode?: 'unusual_activity' | 'policy_violation' | 'credits_exhausted' | 'rate_limited' | 'auth_expired' | 'access_denied';
       errorCode?: FlowWorkerErrorCode;
       error: string;
     }
@@ -1454,21 +1549,8 @@ export async function pollGenerationStatus(params: {
       errorTileCount: number;
     }
 > {
-  try {
-    detectGateError();
-  } catch (err: unknown) {
-    const code =
-      err !== null && typeof err === 'object' && 'code' in err
-        ? String((err as { code?: unknown }).code || '')
-        : '';
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      state: 'error',
-      failoverCode: code === 'LOGIN_REQUIRED' ? 'auth_expired' : 'unusual_activity',
-      errorCode: code === 'LOGIN_REQUIRED' ? 'LOGIN_REQUIRED' : 'UNUSUAL_ACTIVITY',
-      error: message,
-    };
-  }
+  const scan = scanVideoTiles({ maxTiles: 36, scrollTop: false });
+  if (scan.gateError) return flowGateFailure(scan.gateCode, scan.gateMessage || 'Flow 页面受限');
 
   const projectRoot = (url: string) => url.split(/[?#]/)[0]!.replace(/\/$/, '');
   if (isProjectSubpage() || (params?.expectedPageUrl?.includes('/project/') &&
@@ -1483,57 +1565,22 @@ export async function pollGenerationStatus(params: {
     await dismissFlowBenignPopups({ acceptCropSave: true, closeTransientOverlays: false, maxPasses: 3 });
   }
 
-  const scan = scanVideoTiles({ maxTiles: 36, scrollTop: false });
-  if (scan.gateError) {
-    return {
-      state: 'error',
-      failoverCode: 'unusual_activity',
-      errorCode: 'UNUSUAL_ACTIVITY',
-      error: '触发安全验证或异常活动检测，请在浏览器中手动处理',
-    };
-  }
-
   const currentAlerts = collectVisibleAlertTexts().map((text) => ({ text }));
   const baselineAlertTexts = Array.isArray(params?.baselineAlertTexts)
     ? params.baselineAlertTexts
     : [];
-  const newAlerts = findNewlyAppearedEntries(currentAlerts, baselineAlertTexts, false);
-  const actionableAlert = newAlerts.find((a) => isActionableFlowAlertText(a.text));
-  if (actionableAlert) {
-    const classified = classifyFlowErrorTileText(actionableAlert.text);
-    return {
-      state: 'error',
-      failoverCode: classified.failoverCode,
-      errorCode: classified.errorCode,
-      error: classified.message,
-    };
-  }
-
+  const newAlerts = findNewlyAppearedEntries(currentAlerts, baselineAlertTexts);
   const currentErrEntries = collectCurrentErrorTileEntries();
   const baselineErrorCount =
     typeof params?.baselineErrorTileCount === 'number' ? params.baselineErrorTileCount : 0;
   const hasBaselineTexts = Array.isArray(params?.baselineErrorTexts);
   const hasBaselineSigs = Array.isArray(params?.baselineErrorSignatures);
 
-  let newErrorTextSource: string | null = null;
-  if (hasBaselineTexts) {
-    const newByText = findNewlyAppearedEntries(
-      currentErrEntries,
-      params.baselineErrorTexts!,
-      false,
-    );
-    if (newByText.length > 0) {
-      newErrorTextSource = newByText[0]!.text;
-    }
-  } else if (hasBaselineSigs) {
-    const newBySig = findNewlyAppearedEntries(
-      currentErrEntries,
-      params.baselineErrorSignatures!,
-      true,
-    );
-    if (newBySig.length > 0) {
-      newErrorTextSource = newBySig[0]!.text;
-    }
+  let newErrors: ErrorTileSnapshotEntry[] = [];
+  if (hasBaselineTexts || hasBaselineSigs) {
+    const signatures = params?.baselineErrorSignatures ?? [];
+    const texts = params?.baselineErrorTexts ?? signatures.map(s => s.split('|').slice(2).join('|'));
+    newErrors = newErrorEntries(currentErrEntries, texts, signatures);
   } else {
     const currentErrorCount = Math.max(
       scan.errorTileCount,
@@ -1541,17 +1588,25 @@ export async function pollGenerationStatus(params: {
       currentErrEntries.length,
     );
     if (currentErrorCount > baselineErrorCount) {
-      const firstNonEmpty = currentErrEntries.find((e) => e.text.length > 0);
-      newErrorTextSource = firstNonEmpty?.text || 'Flow generation failed';
+      newErrors = currentErrEntries.length ? currentErrEntries : [{ signature: '', text: 'Flow generation failed' }];
     }
   }
 
+  const urgent = [...newAlerts, ...newErrors].find(e =>
+    classifyFlowErrorTileText(e.text).failoverCode === 'unusual_activity');
+  const actionable = urgent ?? newAlerts.find(e => isActionableFlowAlertText(e.text)) ?? newErrors[0];
+  const newErrorTextSource = actionable?.text ?? null;
   if (newErrorTextSource !== null) {
     const classified = classifyFlowErrorTileText(newErrorTextSource);
+    // Only an unambiguous new error card can authorize an audio retry.
+    const audioFailure = classified.errorCode === 'FLOW_GENERATION_FAILED' &&
+      newErrors.length === 1 && actionable === newErrors[0] && hasBaselineTexts &&
+      !scan.tiles.some(t => t.hasProgress) &&
+      /音频生成失败|音訊生成失敗|音頻生成失敗|audio generation failed|failed to generate audio/i.test(newErrorTextSource);
     return {
       state: 'error',
       failoverCode: classified.failoverCode,
-      errorCode: classified.errorCode,
+      errorCode: audioFailure ? 'FLOW_AUDIO_GENERATION_FAILED' : classified.errorCode,
       error: classified.message,
     };
   }

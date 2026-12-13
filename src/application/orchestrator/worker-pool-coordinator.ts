@@ -383,10 +383,7 @@ export class WorkerPoolCoordinator {
         svc.cooldownUntil !== undefined &&
         svc.cooldownUntil <= now
       ) {
-        this.serviceRegistry.clearRuntimeServiceError?.(worker.clientId, sid, {
-          notify: false,
-          onlyIfQuotaFull: true,
-        });
+        this.serviceRegistry.recheckExpiredQuota?.(worker.clientId, sid);
       }
     }
 
@@ -642,7 +639,7 @@ export class WorkerPoolCoordinator {
     if (this.deps.isShutdown()) return null;
     const worker = this.workers.get(clientId);
     if (!worker || worker.visualState === 'offline') return null;
-    if (worker.tabId === null) {
+    if (!worker.supportsTabWorkers && worker.tabId === null) {
       this.syncWorkerState(worker);
       return structuredClone(worker);
     }
@@ -660,8 +657,13 @@ export class WorkerPoolCoordinator {
     this.lastProbeAttemptAt.set(clientId, now);
 
     try {
-      const driver = this.deps.getDriver(worker.pageMode);
-      const probed = await driver.probeAccount(clientId, worker.tabId);
+      // A dual-service browser can report Vids as its active tab even while
+      // the scheduler is waiting for the Flow account balance.
+      if (worker.supportsTabWorkers) {
+        return await this.refreshBrowserCredits(clientId);
+      }
+      if (worker.tabId === null) return null;
+      const probed = await this.deps.getDriver(worker.pageMode).probeAccount(clientId, worker.tabId);
       if (this.deps.isShutdown()) return null;
       const current = this.workers.get(clientId);
       if (!current || current.visualState === 'offline') return null;

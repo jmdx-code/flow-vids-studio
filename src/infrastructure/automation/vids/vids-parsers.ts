@@ -1,3 +1,4 @@
+import { ACCESS_DENIED_RE, AUTH_ERROR_RE, GATE_ERROR_RE, VIDS_DAILY_LIMIT_RE, generationLimitKind } from '../../../shared/browser-prompts.js';
 import type { FailoverCode } from '../flow-driver.js';
 
 export const VIDS_MIN_DURATION_SEC = 3;
@@ -21,15 +22,6 @@ export interface VidsHttpErrorClassification {
   retryable: boolean;
   reason: string;
 }
-
-const VIDS_DAILY_LIMIT_RE =
-  /(?:vids[_\s-]?daily[_\s-]?limit|(?:daily|monthly|weekly)[_\s-]?(?:limit|quota)|reached\s+(?:the|your).*(?:daily|monthly|weekly|generation|video)?\s*limit|try\s+again\s+tomorrow|已达今日上限|已達今日上限|今日生成已满|今日生成已滿|已达每日上限|已達每日上限|已达本月上限|已達本月上限|今日配额|今日配額|本月配额|本月配額)/i;
-
-const VIDS_HOURLY_OR_GENERAL_QUOTA_RE =
-  /(?:hourly\s+limit|quota\s+(?:exceeded|reached|limit|exhausted)|limit\s+reached|generation\s+limit|video\s+limit|try\s+again\s+in\s+\d+|resource_exhausted|达到.*上限|達到.*上限|配额.*用尽|配額.*用盡|配额已满|配額已滿|生成次数.*上限|生成次數已達上限|次數已達上限)/i;
-
-const VIDS_RATE_LIMIT_RE =
-  /(?:\b429\b|too\s+many\s+(?:videos|requests|generations)|rate[_\s-]?limit|請求過於頻繁|请求过于频繁)/i;
 
 /**
  * Clamp any requested clip duration into Google Vids' supported 3..10 second slider range.
@@ -55,16 +47,15 @@ export function parseVidsQuotaMessage(rawText: string): VidsQuotaParseResult {
   }
 
   const trimmed = rawText.replace(/\s+/g, ' ').trim();
-  const isDailyLimit = VIDS_DAILY_LIMIT_RE.test(trimmed);
-  const isGeneralQuota = VIDS_HOURLY_OR_GENERAL_QUOTA_RE.test(trimmed);
-  const isRateLimit = VIDS_RATE_LIMIT_RE.test(trimmed);
-
-  if (isDailyLimit || isGeneralQuota || isRateLimit) {
-    const quotaKind: VidsQuotaKind = isDailyLimit
-      ? 'daily'
-      : isGeneralQuota
-        ? 'hourly'
-        : 'rate_limit';
+  if (GATE_ERROR_RE.test(trimmed) || AUTH_ERROR_RE.test(trimmed) || ACCESS_DENIED_RE.test(trimmed)) {
+    const verification = GATE_ERROR_RE.test(trimmed);
+    const denied = !verification && ACCESS_DENIED_RE.test(trimmed);
+    return { isQuotaExceeded: false, isPolicyViolation: false, isAuthExpired: !verification && !denied,
+      failoverCode: verification ? 'unusual_activity' : denied ? 'access_denied' : 'auth_expired', reason: trimmed };
+  }
+  const quotaKind = generationLimitKind(trimmed);
+  if (quotaKind) {
+    const isDailyLimit = quotaKind === 'daily';
     return {
       isQuotaExceeded: true,
       isPolicyViolation: false,
@@ -90,20 +81,6 @@ export function parseVidsQuotaMessage(rawText: string): VidsQuotaParseResult {
     };
   }
 
-  const isAuthExpired =
-    /(?:sign\s+in\s+again|session\s+expired|not\s+signed\s+in|authentication\s+required|登录已过期|登入已過期|请重新登录)/i.test(
-      trimmed,
-    );
-  if (isAuthExpired) {
-    return {
-      isQuotaExceeded: false,
-      isPolicyViolation: false,
-      isAuthExpired: true,
-      failoverCode: 'auth_expired',
-      reason: trimmed,
-    };
-  }
-
   return {
     isQuotaExceeded: false,
     isPolicyViolation: false,
@@ -120,6 +97,9 @@ export function classifyVidsHttpError(
 ): VidsHttpErrorClassification | null {
   if (status === 429) {
     const parsed = bodyText ? parseVidsQuotaMessage(bodyText) : null;
+    if (parsed?.failoverCode === 'unusual_activity' || parsed?.failoverCode === 'access_denied' || parsed?.failoverCode === 'auth_expired') {
+      return { failoverCode: parsed.failoverCode, retryable: false, reason: parsed.reason ?? parsed.failoverCode };
+    }
     if (parsed?.isDailyLimit) {
       return {
         failoverCode: 'vids_quota_exceeded',
@@ -176,9 +156,14 @@ export function classifyVidsHttpError(
 }
 
 export function isVidsNetworkUrl(url: string): boolean {
-  return /docs\.google\.com\/videos|videogen|batchexecute|generativelanguage|googleapis\.com/i.test(
-    url,
-  );
+  try {
+    const target = new URL(url);
+    return target.protocol === 'https:' &&
+      /^(?:docs\.google\.com|(?:[a-z0-9-]+\.)*googleapis\.com)$/i.test(target.hostname) &&
+      /videogen|generatevideo|generate[_-]video|video:generate|predictlongrunning/i.test(target.pathname);
+  } catch {
+    return false;
+  }
 }
 
 export function mapVidsWorkerPollFailure(input: {
@@ -201,6 +186,21 @@ export function mapVidsWorkerPollFailure(input: {
     input.quotaKind === 'daily' ||
     input.errorCode === 'DAILY_LIMIT' ||
     Boolean(parsedQuota.isDailyLimit);
+
+  // A verification wall or expired login takes precedence over secondary HTTP/quota text.
+  if (input.errorCode === 'VERIFICATION_REQUIRED' || input.failoverCode === 'unusual_activity' ||
+      GATE_ERROR_RE.test(errText)) {
+    return { errorCode: 'VERIFICATION_REQUIRED', failoverCode: 'unusual_activity', reason: errText, httpStatus };
+  }
+  // A legacy worker can send LOGIN_REQUIRED with the generic HTTP label "Forbidden".
+  const explicitLogin = input.errorCode === 'LOGIN_REQUIRED' || input.failoverCode === 'auth_expired';
+  if (input.errorCode === 'ACCESS_DENIED' || input.failoverCode === 'access_denied' ||
+      (!explicitLogin && ACCESS_DENIED_RE.test(errText))) {
+    return { errorCode: 'ACCESS_DENIED', failoverCode: 'access_denied', reason: errText, httpStatus: httpStatus ?? 403 };
+  }
+  if (explicitLogin || AUTH_ERROR_RE.test(errText)) {
+    return { errorCode: 'LOGIN_REQUIRED', failoverCode: 'auth_expired', reason: errText, httpStatus: httpStatus ?? 401 };
+  }
 
   // Preserve explicit transient rate-limit distinction emitted by studio--vids when no daily quota text exists.
   if (
@@ -263,25 +263,8 @@ export function mapVidsWorkerPollFailure(input: {
       };
     case 'RATE_LIMITED':
       return {
-        failoverCode: 'vids_quota_exceeded',
-        quotaKind: 'rate_limit',
-        ...(httpStatus !== undefined ? { httpStatus } : {}),
-        errorCode: input.errorCode,
-        reason: errText,
-      };
-    case 'LOGIN_REQUIRED':
-      return {
-        failoverCode: 'auth_expired',
-        httpStatus: httpStatus ?? 401,
-        errorCode: input.errorCode,
-        reason: errText,
-      };
-    case 'VERIFICATION_REQUIRED':
-      return {
-        failoverCode: 'unusual_activity',
-        ...(httpStatus !== undefined ? { httpStatus } : {}),
-        errorCode: input.errorCode,
-        reason: errText,
+        failoverCode: 'vids_quota_exceeded', quotaKind: 'rate_limit',
+        httpStatus: httpStatus ?? 429, errorCode: input.errorCode, reason: errText,
       };
     case 'POLICY_VIOLATION':
       return {

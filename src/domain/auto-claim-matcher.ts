@@ -280,6 +280,8 @@ export function matchClaimableFlowTiles(input: {
     const cleanMediaId = typeof tile.mediaId === 'string' ? tile.mediaId.trim() : '';
     if (cleanTileId) tileMediaIds.add(cleanTileId);
     if (cleanMediaId) tileMediaIds.add(cleanMediaId);
+    if (tile.asbToken) tileMediaIds.add(tile.asbToken);
+    for (const key of claimTokens) if (key.startsWith('asb:')) tileMediaIds.add(key);
     if (tileMediaIds.size === 0) continue;
 
     const hit = unfinished.find(

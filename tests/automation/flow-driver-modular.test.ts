@@ -2,8 +2,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createContext, runInContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CdpBridgeTransport } from '../../src/infrastructure/bridge/cdp-session-relay.js';
+import { CdpSessionRelay, type CdpBridgeTransport } from '../../src/infrastructure/bridge/cdp-session-relay.js';
 import {
   TabWorkerCluster,
   TabWorkerError,
@@ -340,6 +341,39 @@ describe('flow-driver modular units', () => {
     expect(transportRecovery.commands.filter((c) => c.command === 'upload.dragDrop')).toHaveLength(1);
   });
 
+  it('manual Flow submission waits for a receipt without dispatching a click or retrying on timeout', async () => {
+    for (const accepted of [false, true]) {
+      const transport = new StubTransport();
+      const calls: string[] = [];
+      const handle = makeHandle(async <T>(method: string, params?: unknown): Promise<T> => {
+        calls.push(method);
+        if (method === 'fillPromptAndSubmit') {
+          expect(params).toMatchObject({ manual: true, deferClick: true, requireZeroCredits: true });
+          return { ok: true, deferClickReady: true } as T;
+        }
+        expect(params).toMatchObject({ waitMs: 90_000, allowRetry: false });
+        return { ok: accepted, submitConfirmed: accepted, submitNotAccepted: !accepted } as T;
+      });
+      const result = await submitFlowPromptAndVerify({
+        handle, transport, input: makeBaseInput({
+          flowManualSubmit: true,
+          beforeSubmit: async () => { calls.push('persist'); },
+          onManualSubmitReady: async tab => { calls.push('notify-' + tab); },
+          onSubmitted: () => { calls.push('confirmed'); },
+        }),
+        flowModelId: 'veo_3_1_lite_low_priority', effectiveSelectedModelId: 'veo_3_1_lite_low_priority',
+        appliedDurationSec: 8, strictModelLock: true, requireZeroCredits: true, activeTabId: 101,
+        openedTempTabId: null, email: null, creditsBefore: 0, creditsAfter: null,
+        currentPageUrl: 'https://flow.google.com/project/manual', assetSignature: null, otherScopeClaims: [],
+      });
+      expect(result.ok).toBe(accepted);
+      if (!result.ok) expect(result.failureResult.alreadySubmitted).toBe(true);
+      expect(transport.commands).toHaveLength(0);
+      expect(calls).toEqual(['fillPromptAndSubmit', 'persist', 'notify-101', 'verifySubmitOutcome',
+        ...(accepted ? ['confirmed'] : [])]);
+    }
+  });
+
   it('flow-submission: handles deferClick + one trusted mouse click and fails closed on FLOW_SUBMIT_NOT_ACCEPTED', async () => {
     const transport = new StubTransport();
     let verifyCalls = 0;
@@ -453,8 +487,105 @@ describe('flow-driver modular units', () => {
       expect(rejRes.failureResult.alreadySubmitted).toBe(false);
     }
   });
+  it.each(['recovered', 'cancelled', 'exhausted', 'aborted', 'timeout'])(
+    'retries only a confirmed transient interruption of the same file (%s)',
+    async scenario => {
+      let attempts = 0;
+      const abort = new AbortController();
+      const progress: number[] = [];
+      const transport = new (class extends StubTransport {
+        override async sendCommand<T>(clientId: string, command: string, payload: Record<string, unknown> = {}) {
+          this.commands.push({ clientId, command, payload });
+          const downloadId = ++attempts;
+          const event = { clientId, downloadId, correlationId: payload['correlationId'] };
+          if (scenario !== 'timeout') queueMicrotask(() => {
+            this.emit('downloadEvent', { ...event, state: 'in_progress', bytesReceived: 30, totalBytes: 100 });
+            if (scenario === 'aborted') abort.abort();
+            if (scenario === 'recovered' && attempts === 2) this.emit('downloadEvent', { ...event, state: 'complete' });
+            else this.emit('downloadEvent', { ...event, state: 'interrupted', error: scenario === 'cancelled' ? 'USER_CANCELED' : 'SERVER_FAILED' });
+          });
+          return { downloadId } as T;
+        }
+      })();
+      const url = 'https://flow.google.com/asb/test-file';
+      const done = new CdpSessionRelay(transport, 'test', 101).startDownloadAndWait({
+        url, filename: '09.mp4', mediaId: 'asb:test-file', retryTransient: true, signal: abort.signal,
+        timeoutMs: scenario === 'timeout' ? 50 : 12000, onProgress: n => progress.push(n),
+      });
+      if (scenario === 'recovered') {
+        await expect(done).resolves.toMatchObject({ downloadId: 2 });
+        expect(progress).toEqual([30, 0, 30]);
+      } else await expect(done).rejects.toThrow();
+      expect(attempts).toBe(scenario === 'exhausted' ? 3 : scenario === 'recovered' ? 2 : 1);
+      expect(transport.commands.every(c => c.command === 'download.start' && c.payload['url'] === url && c.payload['mediaId'] === 'asb:test-file')).toBe(true);
+      expect(new Set(transport.commands.map(c => c.payload['correlationId'])).size).toBe(attempts);
+      expect(transport.listenerCount('downloadEvent')).toBe(0);
+    }, 12000,
+  );
+
+
+  it.each(['covered', 'moving', 'promptChanged', 'settled'])(
+    'flow-submission: executes both browser checks after refresh (%s)',
+    async scenario => {
+      const input = makeBaseInput({ renderedPrompt: '台词 “မင်္ဂလာပါ”\n第二行' });
+      const href = 'https://flow.google.com/project/p-reload';
+      let ms = 0;
+      const box = { querySelector: () => ({ textContent: scenario === 'promptChanged' ? '旧文案' : input.renderedPrompt }) };
+      const button = {
+        closest: (selector: string): unknown => selector === 'flow-base-prompt-box' ? box : button,
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({
+          left: 480, top: scenario === 'moving' ? 300 + ms / 10 : 300, width: 40, height: 40,
+        }),
+        addEventListener() {}, removeEventListener() {},
+      };
+      const context = createContext({
+        location: { href, pathname: '/project/p-reload' }, window: { innerHeight: 720 },
+        Date: { now: () => ms }, setTimeout: (cb: () => void, delay: number) => { ms += delay; cb(); },
+        document: {
+          querySelector: () => button,
+          elementFromPoint: () => scenario === 'covered' || ms < 600 ? null : button,
+        },
+      });
+      const transport = new (class extends StubTransport {
+        override async sendCommand<T>(clientId: string, command: string, payload: Record<string, unknown> = {}) {
+          if (command === 'cdp.send' && payload['method'] === 'Runtime.evaluate') {
+            const value = await runInContext((payload['params'] as { expression: string }).expression, context);
+            return { result: { result: { value } } } as T;
+          }
+          return super.sendCommand<T>(clientId, command, payload);
+        }
+      })();
+      let verified = 0;
+      const handle = makeHandle(async <T>(method: string): Promise<T> => {
+        if (method === 'fillPromptAndSubmit') return {
+          ok: true, deferClickReady: true, submitRect: { cx: 500, cy: 380 }, viewportHeight: 780,
+        } as T;
+        expect(method).toBe('verifySubmitOutcome');
+        verified++;
+        return { ok: true, submitConfirmed: true } as T;
+      });
+      const result = await submitFlowPromptAndVerify({
+        input, handle, transport, currentPageUrl: href, activeTabId: 101, openedTempTabId: null,
+        flowModelId: 'veo_3_1_lite_low_priority', effectiveSelectedModelId: 'veo_3_1_lite_low_priority',
+        appliedDurationSec: 8, strictModelLock: true, requireZeroCredits: true,
+        email: null, creditsBefore: 20, creditsAfter: null, assetSignature: null, otherScopeClaims: [],
+      });
+      const presses = transport.commands.filter(c => (c.payload['params'] as { type?: string })?.type === 'mousePressed');
+      const accepted = scenario === 'settled';
+      expect(verified).toBe(accepted ? 1 : 0);
+      expect(presses).toHaveLength(verified);
+      if (accepted) {
+        expect(result.ok).toBe(true);
+        expect(presses[0]?.payload['params']).toMatchObject({ x: 500, y: 320 });
+      } else {
+        expect(result).toMatchObject({ ok: false, failureResult: { alreadySubmitted: false, errorCode: 'FLOW_SUBMIT_NOT_ACCEPTED' } });
+      }
+    },
+  );
 
   it('flow-submission: re-measures shifted button coords after CDP infobar shrink and detects missed click / edit navigation safely', async () => {
+    // If the button remounts and the listener misses both events, still verify the single press.
     // 1. After cdp.attach() pops the 56px debugger infobar, button moves from cy=799 to cy=743.
     //    submitFlowPromptAndVerify must click at settled (882, 743), NOT stale (882, 799).
     const shiftedTransport = new (class extends StubTransport {
@@ -473,7 +604,7 @@ describe('flow-driver modular units', () => {
           }
           if (expr.includes('__fvsSubmitClickProbe') && expr.includes('probeInstalled')) {
             return {
-              result: { result: { value: { probeInstalled: true, clicked: true, pointerDown: true, navigatedToEdit: false } } },
+              result: { result: { value: { probeInstalled: true, clicked: false, pointerDown: false, navigatedToEdit: false } } },
             } as T;
           }
           return { result: { result: { value: true } } } as T;

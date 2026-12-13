@@ -664,7 +664,8 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
 
     // Case B: FLOW_TILE_LOAD_FAILED triggers bounded tab.reload + re-scan and recovers tile!
     let requiredReloads = 2;
-    let gateOnFirstReload = false;
+    let audioMode: 'visible' | 'blank' | null = null;
+    let gateOnFirstReload: string | null = null;
     let refreshes = 0;
     let submissions = 0;
     const tileLoadRecoverTransport: MockClusterTransport = new MockClusterTransport({
@@ -706,14 +707,18 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
             ok: true,
             result: {
               state: 'error',
-              errorCode: 'FLOW_TILE_LOAD_FAILED',
-              error: '失敗 無法載入影片。',
+              errorCode: audioMode ? 'FLOW_AUDIO_GENERATION_FAILED' : 'FLOW_TILE_LOAD_FAILED',
+              error: audioMode ? '音频生成失败，请尝试使用其他提示或发送反馈。' : '失敗 無法載入影片。',
             },
           };
         }
         if (method === 'scanVideoTiles') {
           refreshes = tileLoadRecoverTransport.commands.filter(c => c.command === 'tab.reload').length;
-          if (gateOnFirstReload && refreshes > 0) return { ok: true, result: { gateError: true, tiles: [] } };
+          if (audioMode === 'blank') return { ok: true, result: { tiles: [] } };
+          if (audioMode) return { ok: true, result: { tiles: [{ index: 0, hasError: true, isErrorTile: true, hasProgress: false }] } };
+          if (gateOnFirstReload !== null && refreshes > 0) return {
+            ok: true, result: { gateError: true, gateCode: gateOnFirstReload || undefined, tiles: [] },
+          };
           const sawReload = refreshes >= requiredReloads;
           return {
             ok: true,
@@ -781,13 +786,32 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
     expect(refreshes).toBe(2);
     expect(submissions).toBe(2);
 
-    gateOnFirstReload = true;
+    for (const [code, expected] of [
+      ['VERIFICATION_REQUIRED', 'unusual_activity'], ['LOGIN_REQUIRED', 'auth_expired'],
+      ['RATE_LIMITED', 'rate_limited'], ['ACCESS_DENIED', 'access_denied'],
+      ['QUOTA_FULL', 'credits_exhausted'], ['BUSINESS_ERROR', undefined], ['', undefined],
+    ] as const) {
+      gateOnFirstReload = code;
+      const prior = submissions;
+      tileLoadRecoverTransport.commands.length = 0;
+      const blocked = await runTileRecovery();
+      expect(blocked).toMatchObject({ ok: false, alreadySubmitted: true, errorCode: code || 'BUSINESS_ERROR' });
+      expect(blocked.failoverCode).toBe(expected);
+      expect(refreshes).toBe(1);
+      expect(submissions).toBe(prior + 1);
+    }
+
+    audioMode = 'visible';
     tileLoadRecoverTransport.commands.length = 0;
     expect(await runTileRecovery()).toMatchObject({
-      ok: false, alreadySubmitted: true, failoverCode: 'unusual_activity',
+      ok: false, errorCode: 'FLOW_AUDIO_GENERATION_FAILED', alreadySubmitted: false,
     });
-    expect(refreshes).toBe(1);
-    expect(submissions).toBe(3);
+    expect(refreshes).toBe(0);
+    audioMode = 'blank';
+    expect(await runTileRecovery()).toMatchObject({
+      ok: false, errorCode: 'FLOW_AUDIO_GENERATION_FAILED', alreadySubmitted: true,
+    });
+    expect(refreshes).toBe(0);
 
     // Case C: WORKER_TIMEOUT + scanVideoTiles finds in_progress tile -> returns alreadySubmitted: true to prevent duplicate burn
     const inProgressTransport = new MockClusterTransport({
@@ -927,10 +951,13 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
       },
       cdpEvaluateHandler: (expr) => {
         if (expr === 'document.visibilityState') return 'hidden';
+        if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
         if (expr.includes('collapsiblePromptBoxContainerWithTabsExpanded')) return { ok: true, sidebarOpen: true };
         if (expr.includes('javascriptMaterialdesignGm3WizSlider-slider__track')) return { ok: true, appliedDurationSec: 8 };
         if (expr.includes('promptTextAreaPromptRichTextInputInternal')) return { focused: true, hasText: true };
-        if (expr.includes('collapsiblePromptBoxGenerateButton')) return { ok: true };
         return { ok: true };
       },
     });
@@ -1035,10 +1062,13 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
         },
         cdpEvaluateHandler: (expr) => {
           if (expr === 'document.visibilityState') return 'visible';
-          if (expr.includes('collapsiblePromptBoxContainerWithTabsExpanded')) return { ok: true, sidebarOpen: true };
+          if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
+        if (expr.includes('collapsiblePromptBoxContainerWithTabsExpanded')) return { ok: true, sidebarOpen: true };
           if (expr.includes('javascriptMaterialdesignGm3WizSlider-slider__track')) return { ok: true, appliedDurationSec: 8 };
           if (expr.includes('promptTextAreaPromptRichTextInputInternal')) return { focused: true, hasText: true };
-          if (expr.includes('collapsiblePromptBoxGenerateButton')) return { ok: true };
           return { ok: true };
         },
       });
@@ -1092,9 +1122,13 @@ describe('M4: Automation Drivers & Bridge Recovery', () => {
       },
       cdpEvaluateHandler: (expr) => {
         if (expr === 'document.visibilityState') return 'visible';
-        if (expr.includes('collapsiblePromptBoxGenerateButton')) {
+        if (expr.includes('Google Vids generate button not found')) {
           throw new Error('Cannot send CDP method "Runtime.evaluate": session is not attached');
         }
+        if (expr.includes('Google Vids generate button not found')) return { ready: true, visible: true, disabled: false, cx: 1210, cy: 640 };
+      if (expr.includes('new_generation_card')) return { accepted: true, reason: 'generation_started' };
+      if (expr.includes('previewReady: images.length')) return { previewReady: true };
+      if (expr.includes('matched: Boolean')) return { matched: true };
         if (expr.includes('collapsiblePromptBoxContainerWithTabsExpanded')) return { ok: true, sidebarOpen: true };
         if (expr.includes('javascriptMaterialdesignGm3WizSlider-slider__track')) return { ok: true, appliedDurationSec: 8 };
         if (expr.includes('promptTextAreaPromptRichTextInputInternal')) return { focused: true, hasText: true };

@@ -15,6 +15,7 @@ import {
   sleep,
   waitForCondition,
 } from '../shared/dom-runtime.js';
+import { ACCESS_DENIED_RE, generationLimitKind } from '../../../src/shared/browser-prompts.js';
 import { detectAuthOrVerificationGate } from '../shared/safety-gate.js';
 import {
   dismissBenignDialogs,
@@ -76,6 +77,17 @@ export function detectGateError(): void {
     verificationMessage: '触发安全验证或异常活动检测，请在浏览器中手动处理',
     loginMessage: 'Google 账号未登录，请先在浏览器窗口完成登录',
   });
+  // Only an active modal can block the editor here. Old failed tiles belong to their own jobs.
+  for (const dialog of queryAllSafe(document, '[role="dialog"], [role="alertdialog"], mat-dialog-container, dialog[open]')) {
+    if (!isVisibleElement(dialog)) continue;
+    const text = String((dialog as HTMLElement).innerText || dialog.textContent || '').trim();
+    if (!text || text.length > 1500) continue;
+    if (ACCESS_DENIED_RE.test(text)) throw makeCodedError('ACCESS_DENIED', '当前账号缺少 Flow 使用权限');
+    if (generationLimitKind(text)) throw makeCodedError('RATE_LIMITED', text.slice(0, 500));
+    if (/insufficient (?:AI )?credits|积分不足|積分不足/i.test(text)) {
+      throw makeCodedError('QUOTA_FULL', 'Flow 提示当前操作积分不足');
+    }
+  }
 
   const pathname = String(location.pathname || '');
   if (/^\/(?:fx\/tools\/flow\/)?age-restricted(?:\/|$)/i.test(pathname)) {

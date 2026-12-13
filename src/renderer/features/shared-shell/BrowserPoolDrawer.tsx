@@ -1253,7 +1253,7 @@ export function BrowserPoolDrawer({
                                       worker.activeStage
                                         ? getSegmentStatusMeta(worker.activeStage, { isQueued: false }).label
                                         : '跑图中',
-                                      worker.activeStage === 'polling' &&
+                                      (worker.activeStage === 'polling' || worker.activeStage === 'downloading') &&
                                       worker.activeProgress > 0 &&
                                       worker.activeProgress < 100
                                         ? `${Math.round(worker.activeProgress)}%`

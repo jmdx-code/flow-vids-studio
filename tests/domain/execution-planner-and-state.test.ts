@@ -1072,9 +1072,13 @@ describe('Execution planner & truthful queue state machine', () => {
         expect(retryProjRes.status).toBe(201);
         const retrySeg = retryProjRes.data.segments[0]!;
         let attemptNo = 0;
+        await projectService.patchSettings({ flowRestSeconds: 1, flowManualSubmit: true });
+        const attemptsAt: number[] = [];
         recordedPipelineEvents.length = 0;
         mockFlowExec = async (input) => {
           attemptNo += 1;
+          attemptsAt.push(Date.now());
+          expect(input.flowManualSubmit).toBe(true);
           if (attemptNo === 1) {
             recordedPipelineEvents.length = 0;
             return {
@@ -1111,6 +1115,7 @@ describe('Execution planner & truthful queue state machine', () => {
         });
         await waitForCondition(() => !orchestrator.getPipelineStatus().running, 15_000);
         expect(attemptNo).toBe(2);
+        expect(attemptsAt[1]! - attemptsAt[0]!).toBeGreaterThanOrEqual(950);
         expect(projectService.getProject(retryProjRes.data.id)?.segments[0]?.status).toBe('ready');
         expect(
           recordedPipelineEvents.some(

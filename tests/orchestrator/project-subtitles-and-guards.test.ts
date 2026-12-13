@@ -873,10 +873,12 @@ describe('Project subtitle presets, duplicate-clip guard, immediate silence trim
         videoPath: '/tmp/clip1.mp4',
       })),
       projectService.patchProject(proj.id, { rowHeightPx: 260 }),
+      projectService.saveProject({ ...proj, status: 'running' }, true, 'statusOnly'),
     ]);
 
     const latest = projectService.getProject(proj.id)!;
     expect(latest.rowHeightPx).toBe(260);
+    expect(latest.status).toBe('running');
     expect(latest.segments[0]!.status).toBe('ready');
     expect(latest.segments[0]!.mediaId).toBe('m-0');
     expect(latest.segments[1]!.status).toBe('ready');
@@ -1405,13 +1407,14 @@ describe('Project subtitle presets, duplicate-clip guard, immediate silence trim
   });
 
   it('refreshFlowCredits awaits an in-flight starting probe without SUPERSEDED abort, and orchestrator schedules when a browser becomes ready', async () => {
+    let reads = 0;
     const slowCluster = {
       isSupported: () => true,
       getConnectedClient: () => ({ clientId: 'slow-c1', capabilities: ['tab-workers-v1'] }),
       invalidateTabsCache: () => undefined,
       listTabs: async () => [{ tabId: 701, windowId: 1, url: 'https://flow.google.com/project/p1', title: 'Flow', active: false, pageMode: 'flow' as const }],
       closeTab: async () => true,
-      call: async () => ({}),
+      call: async () => { reads++; await sleep(30); return { creditsBalance: 40 }; },
       ensure: async (_opts: unknown, signal?: AbortSignal) => ({
         clientId: 'slow-c1',
         tabId: 701,
@@ -1465,9 +1468,15 @@ describe('Project subtitle presets, duplicate-clip guard, immediate silence trim
     expect(refreshRes.creditsBalance).toBe(40);
     expect(creditUpdates).toContainEqual({ email: 'slow-ready@example.com', creditsBalance: 40 });
 
+    await Promise.all([registry.refreshFlowCredits('slow-c1'), registry.refreshFlowCredits('slow-c1')]);
+    expect(reads).toBe(1);
+    const late = registry.refreshFlowCredits('slow-c1');
+    await sleep(5);
+    expect(reads).toBe(2);
     registry.reportRuntimeServiceError({
       clientId: 'slow-c1', serviceId: 'flow', errorCode: 'VERIFICATION_REQUIRED', message: '安全验证',
     });
+    expect((await late).state.errorCode).toBe('VERIFICATION_REQUIRED');
     const before = creditUpdates.length;
     await registry.reconcileAll([]);
     await registry.onClientConnected('slow-c1');

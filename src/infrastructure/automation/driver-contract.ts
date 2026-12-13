@@ -16,6 +16,7 @@ export type FailoverCode =
   | 'credits_exhausted'
   | 'rate_limited'
   | 'auth_expired'
+  | 'access_denied'
   | 'policy_violation'
   | 'unusual_activity'
   | 'vids_quota_exceeded'
@@ -85,6 +86,11 @@ export interface GenerationDriverInput {
     mediaId: string | null;
     src: string | null;
   }) => void;
+  /** Last durable ownership check before a potentially billable button press. */
+  beforeSubmit?: () => Promise<void>;
+  /** In manual mode no submit input is dispatched. Wait for a real Flow receipt. */
+  flowManualSubmit?: boolean;
+  onManualSubmitReady?: (tabId: number) => Promise<void>;
   onBaselineObserved?: (info: {
     email: string | null;
     pageUrl: string;

@@ -75,11 +75,16 @@ function isBurmeseLanguage(languageId?: string): boolean {
   return !norm || norm === 'my' || norm.startsWith('my-') || norm.startsWith('my_');
 }
 
+/** Strip pictographs only from the QA input. Keep original prompts and subtitles. */
+export function speechReviewText(text: string): string {
+  return text.replace(/[#*0-9]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\uFE0F\u200D]/gu, '').trim();
+}
+
 function computeExpectedSpeechProfile(
   scriptText: string,
   languageId?: string,
 ): { syllableCount: number; expectedSpeechMs: number } {
-  const text = String(scriptText ?? '').trim();
+  const text = speechReviewText(scriptText);
   if (!text) {
     return { syllableCount: 0, expectedSpeechMs: 0 };
   }
@@ -147,10 +152,6 @@ function buildDiagnosticSummary(params: {
   }
   if (params.status === 'truncated') {
     const details: string[] = [];
-    const hasDurationOrCutoffIssue =
-      params.reasonCodes.includes('speech_cutoff_at_eof') ||
-      params.reasonCodes.includes('duration_shortfall_cutoff') ||
-      params.reasonCodes.includes('low_speech_coverage');
     if (params.reasonCodes.includes('speech_cutoff_at_eof')) {
       details.push(`句尾贴近结束（余量 ${params.effectiveTrailingGapMs}ms）`);
     }
@@ -160,7 +161,7 @@ function buildDiagnosticSummary(params: {
       );
     }
     if (params.reasonCodes.includes('low_speech_coverage')) {
-      details.push(`语音覆盖率仅 ${pct}%`);
+      details.push(`语音时长比仅 ${pct}%`);
     }
     if (
       params.reasonCodes.includes('low_alignment_confidence') &&
@@ -171,13 +172,14 @@ function buildDiagnosticSummary(params: {
     if (params.reasonCodes.includes('trailing_speech_unaligned') && tailPct !== null) {
       details.push(`尾部未对齐 ${tailPct}%`);
     }
-    if (!hasDurationOrCutoffIssue) {
-      return `疑似发音走音、错读或背景音乐干扰（${details.join('，') || `覆盖率 ${pct}%`}）`;
-    }
-    return `疑似少读半句或句尾截断：${details.join('，') || `覆盖率 ${pct}%`}`;
+    return `疑似少读半句或句尾截断：${details.join('，') || `时长比 ${pct}%`}`;
   }
   if (params.status === 'warn') {
+    if (params.reasonCodes.includes('low_speech_coverage')) {
+      return `有效语音偏短（时长比 ${pct}%），未确认漏读，保留原片供复听`;
+    }
     if (
+      params.reasonCodes.includes('low_alignment_confidence') ||
       params.reasonCodes.includes('moderate_alignment_confidence') ||
       params.reasonCodes.includes('trailing_speech_unaligned')
     ) {
@@ -186,11 +188,11 @@ function buildDiagnosticSummary(params: {
       return `语音对齐置信度偏低，建议复听（MMS 置信度 ${confStr}${tailPct !== null ? `，尾部未对齐 ${tailPct}%` : ''}）`;
     }
     if (params.reasonCodes.includes('fast_speaker_marginal_coverage')) {
-      return `语速较快但对齐置信度高 (${params.alignmentConfidence?.toFixed(2) ?? '-'})，判定通过并保留关注（覆盖率 ${pct}%）`;
+      return `语速较快但对齐置信度高 (${params.alignmentConfidence?.toFixed(2) ?? '-'})，判定通过并保留关注（时长比 ${pct}%）`;
     }
-    return `语音基本完整，存在边界提示（覆盖率 ${pct}%，句尾余量 ${params.effectiveTrailingGapMs}ms）`;
+    return `语音基本完整，存在边界提示（时长比 ${pct}%，句尾余量 ${params.effectiveTrailingGapMs}ms）`;
   }
-  return `语音完整（有效语音 ${params.activeSpeechMs}ms / 预期 ${params.expectedSpeechMs}ms，覆盖率 ${pct}%）`;
+  return `语音完整（有效语音 ${params.activeSpeechMs}ms / 预期 ${params.expectedSpeechMs}ms，时长比 ${pct}%）`;
 }
 
 /**
@@ -298,29 +300,17 @@ export function evaluateSpeechCompletenessFromMetrics(
 
   // Rule 3: Substantially low speech coverage ("少读半句")
   if (syllableCount >= 8 && rawCoverageRatio < cfg.minSpeechCoverageRatio) {
-    failReasons.push('low_speech_coverage');
+    // Do not equate a brief pause or faster delivery with a missing sentence.
+    const missingTail = unalignedTrailingRatio !== null && unalignedTrailingRatio >= 0.25;
+    const shortEnvelope = speechOnsetMs !== null && speechOffsetMs !== null &&
+      speechOffsetMs - speechOnsetMs < expectedSpeechMs * 0.5;
+    (hasEofContact || (rawCoverageRatio < 0.52 && (shortEnvelope || missingTail))
+      ? failReasons : warnReasons).push('low_speech_coverage');
   }
 
-  const severeMmsThreshold = Math.min(
-    cfg.minMmsConfidence,
-    Math.max(0.35, Number((cfg.minMmsConfidence - 0.1).toFixed(2))),
-  );
-
-  // Rule 4: Collapsed Meta MMS-FA forced-alignment confidence on Burmese clips.
-  // Severe collapse (< threshold - 0.10) fails outright; borderline confidence (< threshold)
-  // fails only when corroborated by unaligned ending, low coverage, or tight EOF gap,
-  // while clean borderline clips fall into the yellow `warn` band instead of burning retries.
-  if (
-    isBurmese &&
-    syllableCount >= 8 &&
-    alignmentConfidence !== null &&
-    (alignmentConfidence < severeMmsThreshold ||
-      (alignmentConfidence < cfg.minMmsConfidence &&
-        ((unalignedTrailingRatio ?? 0) >= 0.5 ||
-          rawCoverageRatio < 0.78 ||
-          effectiveTrailingGapMs <= 150)))
-  ) {
-    failReasons.push('low_alignment_confidence');
+  if (isBurmese && syllableCount >= 8 && alignmentConfidence !== null &&
+      alignmentConfidence < cfg.minMmsConfidence) {
+    warnReasons.push('low_alignment_confidence');
   }
 
   // Rule 4b: Trailing half-clause failed to align cleanly (strong signal of misread/substituted ending)
@@ -331,7 +321,7 @@ export function evaluateSpeechCompletenessFromMetrics(
     unalignedTrailingRatio >= 0.75 &&
     (alignmentConfidence === null || alignmentConfidence < 0.62)
   ) {
-    failReasons.push('trailing_speech_unaligned');
+    warnReasons.push('trailing_speech_unaligned');
   }
 
   // Rule 5: Severe duration shortfall vs target (>= 7s) coupled with tight EOF or low coverage
@@ -340,16 +330,23 @@ export function evaluateSpeechCompletenessFromMetrics(
     clipDurationMs < targetDurationMs - 1500 &&
     (effectiveTrailingGapMs <= 200 || rawCoverageRatio < 0.82)
   ) {
-    failReasons.push('duration_shortfall_cutoff');
+    (effectiveTrailingGapMs <= 200 && rawCoverageRatio < 0.85 ? failReasons : warnReasons)
+      .push('duration_shortfall_cutoff');
   }
 
+  // A short render or imperfect pronunciation alone does not demonstrate missing audio.
+  if (isFastSpeakerHighConfidence && !failReasons.includes('no_speech_detected')) {
+    if (failReasons.length) warnReasons.push('fast_speaker_marginal_coverage');
+    failReasons.length = 0;
+  }
   // Borderline non-critical warnings (only when no truncation/missing rule triggered)
-  if (failReasons.length === 0) {
+  if (failReasons.length === 0 && warnReasons.length === 0) {
     if (
       isBurmese &&
       syllableCount >= 8 &&
       alignmentConfidence !== null &&
-      alignmentConfidence < Math.max(cfg.minMmsConfidence + 0.13, 0.68)
+      alignmentConfidence < Math.max(cfg.minMmsConfidence + 0.13, 0.68) &&
+      (unalignedTrailingRatio !== 0 || rawCoverageRatio < 0.85 || hasEofContact || !hasVad)
     ) {
       warnReasons.push('moderate_alignment_confidence');
     } else if (
@@ -392,7 +389,7 @@ export function evaluateSpeechCompletenessFromMetrics(
       : 'truncated';
     passed = false;
     severity = 'fail';
-    reasonCodes = failReasons;
+    reasonCodes = [...failReasons, ...warnReasons];
   } else if (warnReasons.length > 0) {
     status = 'warn';
     passed = true;

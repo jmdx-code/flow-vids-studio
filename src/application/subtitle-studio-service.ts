@@ -485,9 +485,38 @@ export class IsolatedAlignmentRunner {
     }
   }
 
+  private async requestAnalysis(
+    worker: UtilityProcessLike,
+    request: AlignWorkerRequest | VadWorkerRequest,
+    signal?: AbortSignal,
+    onProgress?: PendingWorkerRequest['onProgress'],
+  ): Promise<AlignmentWorkerResponse> {
+    const { requestId } = request;
+    // Release this waiter even if the worker is stuck and never acknowledges cancellation.
+    const onAbort = () => {
+      const pending = this.pending.get(requestId);
+      if (!pending) return;
+      this.pending.delete(requestId);
+      pending.resolve({ type: 'cancelled', requestId });
+      try { worker.postMessage({ type: 'cancel', requestId }); } catch { /* worker exited */ }
+    };
+    try {
+      return await new Promise<AlignmentWorkerResponse>((resolve, reject) => {
+        this.pending.set(requestId, { resolve, reject, onProgress });
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (signal?.aborted) return onAbort();
+        worker.postMessage(request);
+      });
+    } finally {
+      this.pending.delete(requestId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
   public async runAlign(
     payload: Omit<AlignWorkerRequest, 'type' | 'requestId'>,
     onProgress?: PendingWorkerRequest['onProgress'],
+    signal?: AbortSignal,
   ): Promise<
     | { cancelled: true }
     | {
@@ -507,21 +536,11 @@ export class IsolatedAlignmentRunner {
 
     try {
       const worker = await this.ensureUtilityWorker();
+      if (signal?.aborted) return { cancelled: true };
       if (worker) {
-        const response = await new Promise<AlignmentWorkerResponse>((resolve, reject) => {
-          this.pending.set(requestId, { resolve, reject, onProgress });
-          const req: AlignWorkerRequest = {
-            type: 'align',
-            requestId,
-            ...payload,
-          };
-          try {
-            worker.postMessage(req);
-          } catch (err) {
-            this.pending.delete(requestId);
-            reject(err instanceof Error ? err : new Error(String(err)));
-          }
-        });
+        const response = await this.requestAnalysis(worker, {
+          type: 'align', requestId, ...payload,
+        }, signal, onProgress);
 
         if (response.type === 'cancelled') {
           return { cancelled: true };
@@ -544,6 +563,8 @@ export class IsolatedAlignmentRunner {
 
       // Direct fallback ONLY when Electron utilityProcess is unavailable (e.g. bare Node tests).
       const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.activeFallbackControllers.set(requestId, {
         batchId: payload.batchId,
         controller,
@@ -605,6 +626,7 @@ export class IsolatedAlignmentRunner {
         }
         throw err;
       } finally {
+        signal?.removeEventListener('abort', onAbort);
         this.activeFallbackControllers.delete(requestId);
       }
     } finally {
@@ -631,48 +653,18 @@ export class IsolatedAlignmentRunner {
       }
 
       const worker = await this.ensureUtilityWorker();
+      if (options.signal?.aborted) return { cancelled: true };
       if (worker) {
-        const onAbort = () => {
-          const cancelReq: AlignmentWorkerRequest = { type: 'cancel', requestId };
-          try {
-            worker.postMessage(cancelReq);
-          } catch {
-            // Ignore if worker already terminated.
-          }
-        };
-        options.signal?.addEventListener('abort', onAbort, { once: true });
-        try {
-          const response = await new Promise<AlignmentWorkerResponse>((resolve, reject) => {
-            this.pending.set(requestId, { resolve, reject });
-            const req: VadWorkerRequest = {
-              type: 'vad',
-              requestId,
-              audioPath,
-              modelsDir: options.modelsDir,
-              sileroVadPath: options.sileroVadPath,
-              ffmpegPath: options.ffmpegPath,
-              reservedCpuCores: options.reservedCpuCores,
-            };
-            try {
-              worker.postMessage(req);
-            } catch (err) {
-              this.pending.delete(requestId);
-              reject(err instanceof Error ? err : new Error(String(err)));
-            }
-          });
-          if (response.type === 'cancelled') {
-            return { cancelled: true };
-          }
-          if (response.type !== 'vadResult') {
-            throw new Error(`Unexpected VAD worker response: ${response.type}`);
-          }
-          return {
-            cancelled: false,
-            vadIslands: response.vadIslands,
-          };
-        } finally {
-          options.signal?.removeEventListener('abort', onAbort);
+        const response = await this.requestAnalysis(worker, {
+          type: 'vad', requestId, audioPath,
+          modelsDir: options.modelsDir, sileroVadPath: options.sileroVadPath,
+          ffmpegPath: options.ffmpegPath, reservedCpuCores: options.reservedCpuCores,
+        }, options.signal);
+        if (response.type === 'cancelled') return { cancelled: true };
+        if (response.type !== 'vadResult') {
+          throw new Error(`Unexpected VAD worker response: ${response.type}`);
         }
+        return { cancelled: false, vadIslands: response.vadIslands };
       }
 
       // Direct fallback ONLY when Electron utilityProcess is unavailable (e.g. bare Node tests).
@@ -1226,6 +1218,9 @@ export class SubtitleStudioService {
     const { modelsDir, modelPaths, ffmpegPath } = await this.resolveModelPathsForAlignment();
     const languageId = input.languageId ?? this.getDefaultLanguageId?.() ?? 'my';
 
+    // Allow longer films proportionally more time without leaving short projects waiting forever.
+    const duration = input.clipAnchors.reduce((end, anchor) => Math.max(end, anchor.endMs), 0);
+    const deadline = AbortSignal.timeout(Math.min(3_600_000, Math.max(120_000, Math.ceil(duration * 3))));
     const res = await this.runner.runAlign(
       {
         audioPath: input.audioPath,
@@ -1241,10 +1236,13 @@ export class SubtitleStudioService {
         anchorToleranceMs: input.anchorToleranceMs,
       },
       input.onProgress,
+      deadline,
     );
 
     if (res.cancelled) {
-      throw new Error('Alignment cancelled');
+      throw new Error(deadline.aborted
+        ? '字幕对齐超时，已结束本次等待，可单独重新对齐字幕'
+        : 'Alignment cancelled');
     }
 
     if (res.previewWavPath) {
@@ -1333,7 +1331,7 @@ export class SubtitleStudioService {
     let alignmentConfidence: number | null = null;
     let unalignedTrailingRatio: number | null = null;
 
-    if (autoUseMmsVerify && isMy && hasMms && hasSilero && trimmedScript.length > 0) {
+    if (!options.signal?.aborted && autoUseMmsVerify && isMy && hasMms && hasSilero && trimmedScript.length > 0) {
       try {
         const preset = resolveSubtitlePreset(studioSettings, undefined, 'my');
         const cleaned = cleanAndSplitTextWithPreset(trimmedScript, preset).lines;
@@ -1352,7 +1350,7 @@ export class SubtitleStudioService {
             sileroVadPath: resolved.sileroVadPath!,
           },
           ffmpegPath: resolved.ffmpegPath ?? undefined,
-        });
+        }, undefined, options.signal);
 
         if (!alignRes.cancelled) {
           if (!hasVad) {

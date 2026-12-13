@@ -1,3 +1,4 @@
+import { quotaReview } from '../../shared/browser-prompts.js';
 import {
   FlowModelIdSchema,
   FlowPlanTierSchema,
@@ -51,7 +52,7 @@ const ERROR_MESSAGES: Partial<Record<BrowserServiceErrorCode, string>> = {
   CAPABILITY_MISSING: '扩展未升级到集群工作器版本，请在浏览器扩展管理页刷新扩展',
   LOGIN_REQUIRED: 'Google 账号未登录，请在浏览器窗口完成登录后点“重试”',
   VERIFICATION_REQUIRED: '触发安全验证，请先在浏览器中处理，再复检服务状态',
-  QUOTA_FULL: '今日配额已满，请切换其他账号或稍后重试',
+  QUOTA_FULL: '当前服务配额受限，请查看页面提示或稍后复检',
   TAB_CLOSED: '平台标签页已被关闭，请勾选或点击“重试”重新打开',
   WORKER_TIMEOUT: '页面加载或检测超时，请点击“重试”',
   TRANSPORT_ERROR: '浏览器通信中断，请点击“重试”',
@@ -334,6 +335,8 @@ export class BrowserServiceRegistry {
   >();
   private readonly lastOnlineAtByClient = new Map<string, number>();
   private readonly offlineGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly quotaTimer: ReturnType<typeof setInterval>;
+  private readonly creditReads = new WeakMap<InternalServiceEntry, Promise<ServiceProbeOutcome>>();
   private opSeq = 0;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -346,9 +349,34 @@ export class BrowserServiceRegistry {
     this.onFlowModelsProbed = deps.onFlowModelsProbed;
     this.onAccountCreditsUpdated = deps.onAccountCreditsUpdated;
     this.onChange = deps.onChange;
+    this.quotaTimer = setInterval(() => {
+      for (const entry of this.entries.values()) {
+        if (entry.errorCode === 'QUOTA_FULL') this.recheckExpiredQuota(entry.clientId, entry.serviceId);
+      }
+    }, 20_000);
+    this.quotaTimer.unref?.();
+  }
+
+  public recheckExpiredQuota(clientId: string, serviceId: PlatformId): void {
+    const k = keyOf(clientId, serviceId);
+    const entry = this.entries.get(k);
+    if (!entry?.enabled || entry.status !== 'error' || entry.errorCode !== 'QUOTA_FULL' ||
+        entry.cooldownUntil == null || entry.cooldownUntil > Date.now() || this.ops.has(k) ||
+        !this.cluster.getConnectedClient(clientId)) return;
+    // Stay unavailable until the page actually confirms that this service works.
+    this.entries.set(k, { ...entry, status: 'starting', message: '正在复检配额', updatedAt: Date.now() });
+    void this.toggle(clientId, serviceId, true, {
+      openIfMissing: false, persistPref: false, allowProbeReload: false,
+    }).catch(() => {
+      const latest = this.entries.get(k);
+      if (latest?.status === 'starting' && !this.ops.has(k)) {
+        this.entries.set(k, { ...entry, cooldownUntil: Date.now() + 60_000, message: '配额复检失败，稍后再查' });
+      }
+    });
   }
 
   public dispose(): void {
+    clearInterval(this.quotaTimer);
     for (const timer of this.offlineGraceTimers.values()) {
       clearTimeout(timer);
     }
@@ -767,6 +795,14 @@ export class BrowserServiceRegistry {
               err instanceof Error ? err.message : String(err),
               { clientId },
             );
+      if ((mapped.code === 'QUOTA_FULL' && serviceId === 'vids') || mapped.code === 'RATE_LIMITED') {
+        const { label, minutes, reset } = quotaReview(mapped.message);
+        return makeErrorEntry(clientId, serviceId, 'QUOTA_FULL',
+          `${label}${reset}，${minutes} 分钟后自动复检`, {
+            tabId: ensuredTabId, ownedTab: ensuredOwnedTab, url: ensuredUrl,
+            cooldownReason: 'quota_recheck', cooldownUntil: Date.now() + minutes * 60_000,
+          });
+      }
       return makeErrorEntry(
         clientId,
         serviceId,
@@ -886,6 +922,21 @@ export class BrowserServiceRegistry {
     await this.initialize();
     const k = keyOf(clientId, 'flow');
     const current = this.entries.get(k);
+    if (!current) return this.refreshFlowCreditsOnce(clientId, k, current);
+    const pending = this.creditReads.get(current);
+    if (pending) return pending;
+    const read = this.refreshFlowCreditsOnce(clientId, k, current);
+    this.creditReads.set(current, read);
+    try {
+      return await read;
+    } finally {
+      this.creditReads.delete(current);
+    }
+  }
+
+  private async refreshFlowCreditsOnce(
+    clientId: string, k: string, current: InternalServiceEntry | undefined,
+  ): Promise<ServiceProbeOutcome> {
 
     if (current?.enabled && current.errorCode === 'VERIFICATION_REQUIRED') {
       return { state: cloneEntry(current), email: current.email, creditsBalance: current.creditsBalance };
@@ -947,6 +998,11 @@ export class BrowserServiceRegistry {
           timeoutMs: 25_000,
         });
 
+        // A response started before a challenge, tab replacement or toggle cannot clear the new state.
+        const latest = this.entries.get(k);
+        if (latest && latest !== current) {
+          return { state: cloneEntry(latest), email: latest.email, creditsBalance: latest.creditsBalance };
+        }
         const email =
           typeof res?.email === 'string' && res.email.trim()
             ? res.email.trim().toLowerCase()
@@ -1057,11 +1113,16 @@ export class BrowserServiceRegistry {
           creditsBalance,
         };
       } catch (err: unknown) {
+        const latest = this.entries.get(k);
+        if (latest && latest !== current) {
+          return { state: cloneEntry(latest), email: latest.email, creditsBalance: latest.creditsBalance };
+        }
         // If tab was closed or invalid, fall through to recheck/auto-open below.
         const mapped = err instanceof TabWorkerError ? err : null;
         if (
           mapped &&
-          (mapped.code === 'LOGIN_REQUIRED' || mapped.code === 'VERIFICATION_REQUIRED')
+          (mapped.code === 'LOGIN_REQUIRED' || mapped.code === 'VERIFICATION_REQUIRED' ||
+           mapped.code === 'ACCESS_DENIED' || mapped.code === 'RATE_LIMITED' || mapped.code === 'QUOTA_FULL')
         ) {
           const failed = makeErrorEntry(
             clientId,
@@ -1245,11 +1306,7 @@ export class BrowserServiceRegistry {
               now >= entry.cooldownUntil &&
               !this.ops.has(k)
             ) {
-              this.clearRuntimeServiceError(clientId, entry.serviceId, {
-                notify: false,
-                onlyIfQuotaFull: true,
-              });
-              void this.verifyExistingOrEnsure(clientId, entry.serviceId, false).catch(() => undefined);
+              this.recheckExpiredQuota(clientId, entry.serviceId);
             } else if (
               entry.status === 'error' &&
               (entry.errorCode === 'WORKER_TIMEOUT' ||

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { classifyAutomationFailure } from '../../../domain/scheduler-rules.js';
 import {
   isFlowModelLabelMatch,
@@ -78,6 +79,13 @@ export function normalizeFlowMediaUrlKey(rawUrl: string): string | null {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     const host = parsed.hostname.toLowerCase();
+    // Vids serves unrelated clips from one endpoint. Never persist its signed
+    // query or treat a legacy bare /download key as a media identifier.
+    if (host === 'contribution-rt.usercontent.google.com' && /^\/download\/?$/.test(parsed.pathname)) {
+      return parsed.search
+        ? 'vids:' + createHash('sha256').update(parsed.search).digest('hex')
+        : null;
+    }
     const isFlowOrLabsHost =
       host === 'flow.google.com' ||
       host.endsWith('.flow.google.com') ||

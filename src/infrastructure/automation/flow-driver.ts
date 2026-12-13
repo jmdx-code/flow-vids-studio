@@ -256,6 +256,7 @@ export class FlowAutomationDriver implements AutomationDriver {
         otherScopeClaims: runScope.collectOtherScopeClaims(),
       });
       if (!submitOutcome.ok) {
+        hasSubmitted = submitOutcome.failureResult.alreadySubmitted === true;
         return submitOutcome.failureResult;
       }
 
@@ -310,6 +311,10 @@ export class FlowAutomationDriver implements AutomationDriver {
         failoverCode = 'unusual_activity';
       } else if (code === 'LOGIN_REQUIRED' || /accounts\.google\.com|登录/i.test(message)) {
         failoverCode = 'auth_expired';
+      } else if (code === 'ACCESS_DENIED') {
+        failoverCode = 'access_denied';
+      } else if (code === 'RATE_LIMITED') {
+        failoverCode = 'rate_limited';
       } else if (code === 'QUOTA_FULL') {
         failoverCode = 'credits_exhausted';
       } else if (
@@ -351,7 +356,9 @@ export class FlowAutomationDriver implements AutomationDriver {
       };
     } finally {
       runScope.cleanupOnExit(readyVideo !== null, hasSubmitted);
-      await this.sessionManager.closeTempTab(this.transport, input.clientId, openedTempTabId);
+      if (!hasSubmitted || readyVideo) {
+        await this.sessionManager.closeTempTab(this.transport, input.clientId, openedTempTabId);
+      }
     }
   }
 }

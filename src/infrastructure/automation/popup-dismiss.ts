@@ -1,3 +1,7 @@
+import {
+  AUTH_ERROR_RE, GATE_ERROR_RE, DISMISS_ONLY_RE, ACCESS_DENIED_RE, SENSITIVE_DIALOG_RE, GENERATION_LIMIT_RE,
+} from '../../shared/browser-prompts.js';
+
 export interface DismissPopupsOptions {
   platform: 'flow' | 'vids';
   closeTransientOverlays?: boolean;
@@ -8,7 +12,8 @@ export interface DismissPopupsResult {
   ok: boolean;
   dismissedCount: number;
   actions: string[];
-  gateDetected: 'verification' | 'auth' | null;
+  gateDetected: 'verification' | 'auth' | 'limit' | 'access' | null;
+  detail?: string;
 }
 
 /**
@@ -113,8 +118,12 @@ export function buildDismissPopupsScript(options: DismissPopupsOptions): string 
 
     const CHALLENGE_URL_RE = /\\/sorry\\/index|\\/checkpoint|\\/challenge\\//i;
     const STRIP_FOOTER_RE = /(?:this\\s+site\\s+is\\s+protected\\s+by\\s+recaptcha|protected\\s+by\\s+recaptcha|本网站受\\s*recaptcha\\s*保护|本網站受\\s*recaptcha\\s*保護)[^\\n。.]*/gi;
-    const VERIFICATION_TEXT_RE = /verify\\s+you\\s+are\\s+human|confirm\\s+you(?:'|’)re\\s+not\\s+a\\s+robot|unusual\\s+activity|unusual\\s+traffic|suspicious\\s+activity|automated\\s+queries|异常活动|異常活動|不尋常的活動|人机验证|人機驗證|安全验证|安全驗證/i;
-    const AUTH_RE = /sign\\s+in\\s+again|session\\s+expired|not\\s+signed\\s+in|authentication\\s+required|登录已过期|登入已過期|请重新登录/i;
+    const VERIFICATION_TEXT_RE = ${GATE_ERROR_RE};
+    const AUTH_RE = ${AUTH_ERROR_RE};
+    const DISMISS_ONLY_RE = ${DISMISS_ONLY_RE};
+    const SENSITIVE_DIALOG_RE = ${SENSITIVE_DIALOG_RE};
+    const ACCESS_DENIED_RE = ${ACCESS_DENIED_RE};
+    const LIMIT_RE = ${GENERATION_LIMIT_RE};
     const DESTRUCTIVE_RE = /(?:delete|remove|discard|erase|sign\\s*out|log\\s*out|logout|upgrade|subscribe|purchase|buy\\s+credits|billing|payment|leave\\s+page|cancel\\s+plan|claim(?:\\s+offer)?|view\\s+all\\s+changelogs|查看所有變更記錄|查看所有变更记录|兑换|領取|领取|删除|刪除|移除|丢弃|捨棄|退出登录|退出登入|登出|升级|升級|购买|購買|订阅|訂閱|付款|付费)/i;
     const SAFE_BUTTON_RE = /^(?:got\\s*it|ok|okay|continue(?:\\s+to\\s+upload)?|dismiss|close|accept(?:\\s+all|\\s*(?:&|and)\\s*continue)?|i\\s+agree(?:[，,]?\\s*(?:do\\s+not|don't)\\s+show\\s+again|\\s*(?:&|and)\\s*continue)?|agree(?:\\s*(?:&|and)\\s*continue)?|allow(?:\\s+all)?|confirm(?:\\s*(?:&|and)\\s*continue)?|done|next|skip(?:\\s+tour)?|not\\s+now|maybe\\s+later|no\\s+thanks|start\\s+creating|try\\s+it(?:\\s+now)?|get\\s*started|understand|i\\s+understand|开始使用|開始使用|立即开始|立即開始|进入|進入|继续使用|繼續使用|下一步|我同意(?:[，,]\\s*(?:不再显示|不再顯示|不要再显示|不要再顯示))?|同意并继续|同意並繼續|同意并上传|同意並上傳|同意|接受(?:并继续|並繼續)?|全部接受|允许|允許|确定|確定|确认(?:并继续|確認並繼續)?|完成|关闭|關閉|跳过(?:引导|導覽)?|跳過(?:導覽|引导)?|以后再说|以後再說|暂不|暫不|不用了|开始创作|開始創作|知道了|我知道了|好的|明白|继续|繼續|立即体验|立即體驗)$/i;
     const CROP_BUTTON_RE = /^(?:crop\\s*(?:and|&)\\s*save|save|apply|confirm|done|ok|裁切并保存|裁切並儲存|裁剪并保存|裁剪並儲存|保存|儲存|应用|套用|确认|確認|完成)$/i;
@@ -532,32 +541,15 @@ export function buildDismissPopupsScript(options: DismissPopupsOptions): string 
           }
         }
 
+        if (LIMIT_RE.test(dlgText)) {
+          return { ok: true, dismissedCount, actions, gateDetected: 'limit', detail: dlgText.slice(0, 500) };
+        }
+        if (ACCESS_DENIED_RE.test(dlgText)) {
+          return { ok: true, dismissedCount, actions, gateDetected: 'access' };
+        }
         const looksLikeCropModal =
-          cfg.acceptCropSave &&
+          !SENSITIVE_DIALOG_RE.test(dlgText) && cfg.acceptCropSave &&
           (/(?:crop|aspect|裁剪|裁切)/i.test(dlgText) || Boolean(dlg.querySelector('canvas, [class*="crop" i]')));
-
-        // Check unchecked terms/agree/authorization checkboxes (skip marketing/research) before clicking confirm
-        let checkedConsentBox = false;
-        const checkboxes = Array.from(dlg.querySelectorAll('input[type="checkbox"], [role="checkbox"], mat-checkbox'));
-        for (const cb of checkboxes) {
-          if (!isVisible(cb)) continue;
-          const isChecked =
-            cb.checked === true ||
-            cb.getAttribute('aria-checked') === 'true' ||
-            cb.querySelector('input[type="checkbox"]')?.checked === true;
-          if (isChecked) continue;
-          const labelTxt = String(cb.closest('label, mat-checkbox, div')?.textContent || dlgText);
-          if (MARKETING_BOX_RE.test(labelTxt)) continue;
-          if (CONSENT_CHECKBOX_RE.test(labelTxt)) {
-            const clickTarget = cb.querySelector('input, button') || cb;
-            clickTarget.click();
-            actions.push('dialog:check-consent');
-            checkedConsentBox = true;
-          }
-        }
-        if (checkedConsentBox) {
-          await sleep(220);
-        }
 
         const buttons = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(isClickableSafe);
         let chosenBtn = null;
@@ -575,7 +567,7 @@ export function buildDismissPopupsScript(options: DismissPopupsOptions): string 
           chosenBtn = buttons.find((b) => {
             const lbl = getControlLabel(b);
             if (/^(?:previous|上一步)$/i.test(lbl.cleanText)) return false;
-            return SAFE_BUTTON_RE.test(lbl.cleanText) || SAFE_BUTTON_RE.test(lbl.aria);
+            return DISMISS_ONLY_RE.test(lbl.cleanText || lbl.aria);
           }) || null;
           if (chosenBtn) chosenReason = 'dialog:safe-button';
         }
@@ -647,7 +639,7 @@ export function buildDismissPopupsScript(options: DismissPopupsOptions): string 
             b.classList.contains('close-button') ||
             iconTxt === 'close' ||
             SAFE_CLOSE_ARIA_RE.test(lbl.aria) ||
-            SAFE_BUTTON_RE.test(lbl.cleanText)
+            DISMISS_ONLY_RE.test(lbl.cleanText)
           );
         });
         if (flowBannerBtn) {
@@ -702,8 +694,7 @@ export function buildDismissPopupsScript(options: DismissPopupsOptions): string 
           const lbl = getControlLabel(b);
           const iconTxt = String(b.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
           return (
-            SAFE_BUTTON_RE.test(lbl.cleanText) ||
-            SAFE_BUTTON_RE.test(lbl.aria) ||
+            DISMISS_ONLY_RE.test(lbl.cleanText || lbl.aria) ||
             iconTxt === 'close' ||
             SAFE_CLOSE_ARIA_RE.test(lbl.aria)
           );

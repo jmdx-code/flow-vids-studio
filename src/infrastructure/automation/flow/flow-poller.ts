@@ -121,6 +121,7 @@ export type FlowTileRecoveryResult = TileCheck & {
   handle: TabWorkerHandle;
   activeTabId: number;
   currentPageUrl: string;
+  confirmedEmpty: boolean;
 };
 
 export async function tryRecoverPostSubmitTile(params: {
@@ -162,6 +163,7 @@ export async function tryRecoverPostSubmitTile(params: {
   const changedWorkspace = (url?: string) => Boolean(url && params.currentPageUrl.includes('/project/') &&
     root(url) !== root(params.currentPageUrl));
   let leftWorkspace = false;
+  let checkedEmpty = false;
   const checkAccess = (candidate: TabWorkerHandle) => {
     if (candidate.loginRequired) {
       throw new TabWorkerError('LOGIN_REQUIRED', 'Flow 需要重新登录', { clientId: input.clientId });
@@ -176,9 +178,13 @@ export async function tryRecoverPostSubmitTile(params: {
     targetHandle: TabWorkerHandle,
     targetTabId: number,
   ): Promise<TileCheck> => {
+    checkedEmpty = false;
     const scan = await targetHandle.call<{
       url?: string;
       gateError?: boolean;
+      gateCode?: string;
+      gateMessage?: string;
+      errorTileCount?: number;
       tiles?: Array<{
         index: number;
         tileId: string | null;
@@ -202,14 +208,23 @@ export async function tryRecoverPostSubmitTile(params: {
     );
 
     if (scan?.gateError) {
-      throw new TabWorkerError('VERIFICATION_REQUIRED', 'Flow 复检遇到登录或安全验证，请在浏览器中处理', { clientId: input.clientId });
+      const code = scan.gateCode;
+      const reason = code === 'VERIFICATION_REQUIRED' || code === 'LOGIN_REQUIRED' || code === 'ACCESS_DENIED' ||
+        code === 'RATE_LIMITED' || code === 'QUOTA_FULL' ? code : 'BUSINESS_ERROR';
+      throw new TabWorkerError(reason, scan.gateMessage || 'Flow 复检受阻，已停止刷新并保留原任务', {
+        clientId: input.clientId, tabId: activeTabId,
+      });
     }
     if (changedWorkspace(scan?.url)) {
       leftWorkspace = true;
       return { status: 'none' };
     }
     const rawTiles = Array.isArray(scan?.tiles) ? scan.tiles : [];
-    if (rawTiles.length === 0) return { status: 'none' };
+    const failureVisible = (scan?.errorTileCount ?? 0) > 0 || rawTiles.some(t => t.hasError || t.isErrorTile);
+    if (rawTiles.length === 0) {
+      checkedEmpty = failureVisible && Array.isArray(scan?.tiles) && baselineIds.size === 0;
+      return { status: 'none' };
+    }
 
     const nowTs = Date.now();
     const normalizedTiles: ClaimableFlowTile[] = rawTiles.map((t) => {
@@ -338,11 +353,13 @@ export async function tryRecoverPostSubmitTile(params: {
       };
     }
 
+    checkedEmpty = failureVisible && plan.ambiguous.length === 0 && !match && !rawTiles.some(t => t.hasProgress);
     return { status: 'none' };
   };
 
   const result = (check: TileCheck): FlowTileRecoveryResult =>
-    ({ ...check, handle, activeTabId, currentPageUrl });
+    ({ ...check, handle, activeTabId, currentPageUrl,
+      confirmedEmpty: checkedEmpty && !leftWorkspace && !isConcurrentNow() && !input.signal?.aborted });
   const attach = async (closed: boolean) => {
     cluster.invalidateTabsCache?.(input.clientId);
     const candidate = await cluster.ensure({
@@ -674,6 +691,7 @@ export async function pollAndRecoverFlowTile(params: {
       const explicitAccountFailover =
         pollRes.failoverCode === 'credits_exhausted' ||
         pollRes.failoverCode === 'rate_limited' ||
+        pollRes.failoverCode === 'access_denied' ||
         pollRes.failoverCode === 'auth_expired' ||
         pollRes.failoverCode === 'unusual_activity' ||
         pollRes.failoverCode === 'policy_violation';
@@ -760,7 +778,8 @@ export async function pollAndRecoverFlowTile(params: {
         actualModelId: effectiveSelectedModelId,
         appliedDurationSec,
         // A failed preview does not prove that generation failed.
-        alreadySubmitted: errCode === 'FLOW_TILE_LOAD_FAILED',
+        alreadySubmitted: errCode !== 'FLOW_AUDIO_GENERATION_FAILED' || !recovered.confirmedEmpty ||
+          Boolean(input.concurrentSiblingsActive || input.isConcurrentActive?.()),
         assignedClientId: input.clientId,
         assignedTabId: activeTabId,
         submittedAt,
@@ -889,6 +908,10 @@ export async function pollAndRecoverFlowTile(params: {
     url: readyVideo.url,
     filename: input.downloadFilename,
     mediaId: readyVideo.mediaId,
+    retryTransient: true,
+    signal: input.signal,
+    onProgress: progress => input.onProgress?.({ stage: 'downloading', progress,
+      message: progress ? `下载中 ${progress}%` : '下载中断，准备重新下载同一成片' }),
   });
 
   input.onProgress?.({ stage: 'ready', progress: 100, message: 'Flow clip downloaded' });

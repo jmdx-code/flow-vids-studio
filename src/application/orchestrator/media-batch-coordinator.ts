@@ -80,6 +80,7 @@ export class MediaBatchCoordinator {
   private readonly deps: MediaBatchCoordinatorDeps;
 
   private readonly postProcessingProjects = new Set<string>();
+  private readonly activeMediaStages = new Set<string>();
   private readonly projectAnchors = new Map<string, ClipAnchor[]>();
   private readonly segmentAudioCache = new Map<
     string,
@@ -110,11 +111,11 @@ export class MediaBatchCoordinator {
   }
 
   public isProjectPostProcessing(projectId: string): boolean {
-    return this.postProcessingProjects.has(projectId);
+    return this.postProcessingProjects.has(projectId) || this.activeMediaStages.has(projectId);
   }
 
   public getPostProcessingCount(): number {
-    return this.postProcessingProjects.size;
+    return new Set([...this.postProcessingProjects, ...this.activeMediaStages]).size;
   }
 
   public refreshAndEmitBatchGenerationMetrics(): void {
@@ -165,6 +166,7 @@ export class MediaBatchCoordinator {
     }
     if (
       this.isBatchActive() ||
+      this.getPostProcessingCount() > 0 ||
       this.deps.isPipelineRunning() ||
       this.deps.getInFlightCount() > 0
     ) {
@@ -215,8 +217,9 @@ export class MediaBatchCoordinator {
     const needsGenerationIds: string[] = [];
     for (const proj of targetProjects) {
       let currentProj = proj;
-      if (proj.segments.some((s) => s.status === 'failed' || s.status === 'needs_check')) {
+      if (proj.segments.some((s) => !s.awaitingClaim && (s.status === 'failed' || s.status === 'needs_check'))) {
         for (const seg of proj.segments) {
+          if (seg.awaitingClaim) continue;
           if (seg.status === 'needs_check') {
             await this.deps.rejectRetainedNeedsCheckClip?.(proj, seg);
           }
@@ -224,10 +227,10 @@ export class MediaBatchCoordinator {
             this.deps.clearSegmentClipFingerprint(proj.id, seg.id);
           }
         }
-        currentProj = await this.projectService.retryFailedSegments(proj.id);
+        currentProj = await this.projectService.retryFailedSegments(proj.id, { preserveSubmitted: true });
       }
       normalizedProjects.push(currentProj);
-      if (currentProj.segments.some((s) => s.status === 'pending' || isSegmentActiveStatus(s.status))) {
+      if (currentProj.segments.some((s) => s.awaitingClaim || s.status === 'pending' || isSegmentActiveStatus(s.status))) {
         needsGenerationIds.push(currentProj.id);
       }
     }
@@ -398,7 +401,7 @@ export class MediaBatchCoordinator {
     if (this.batchStatus.phase !== desiredPhase) {
       this.batchStatus.phase = desiredPhase;
       this.batchStatus.currentStepLabel = anyQaRetrying
-        ? '检测到语音截断/异常，正在自动质检重跑...'
+        ? '疑似漏读，已保留原片，安排一次补跑…'
         : '正在调度生成分句视频...';
       changed = true;
     }
@@ -622,6 +625,9 @@ export class MediaBatchCoordinator {
 
         outcome.finalVideoPath = proj.finalVideoPath;
         outcome.srtPath = proj.finalSrtPath ?? outcome.srtPath;
+        if (outcome.qaFailedSegments > 0) {
+          warnings.push(outcome.qaFailedSegments + ' 段疑似漏读，已合并，建议复听');
+        }
         outcome.status = 'completed';
         this.batchStatus.completedProjects += 1;
         if (warnings.length > 0) {
@@ -668,7 +674,7 @@ export class MediaBatchCoordinator {
   }
 
   public async maybeFinalizeProject(projectId: string): Promise<void> {
-    if (this.deps.isShutdown() || this.postProcessingProjects.has(projectId)) return;
+    if (this.deps.isShutdown() || this.isProjectPostProcessing(projectId)) return;
 
     const project = this.projectService.getProject(projectId);
     if (!project || project.segments.length === 0) return;
@@ -688,7 +694,11 @@ export class MediaBatchCoordinator {
 
     const allReady = project.segments.every((s) => s.status === 'ready' && Boolean(s.videoPath));
     if (allReady) {
-      if (project.status === 'done' && project.finalVideoPath) {
+      if (project.status === 'done' && project.finalVideoPath && fs.existsSync(project.finalVideoPath)) {
+        return;
+      }
+      // A failed merge must not be retried on every scheduler heartbeat.
+      if (project.status === 'failed' && project.error) {
         return;
       }
 
@@ -776,9 +786,48 @@ export class MediaBatchCoordinator {
     }
   }
 
+  // Manual, batch and automatic calls must release the stage on every error path.
+  private async runMediaStage(
+    projectId: string,
+    stage: 'concatenating' | 'aligning_subtitles',
+    operation: () => Promise<VideoProject>,
+  ): Promise<VideoProject> {
+    if (this.activeMediaStages.has(projectId)) {
+      throw new ServiceHttpError(409, 'PROJECT_MEDIA_BUSY', '此项目正在合并或对齐字幕，请等待完成');
+    }
+    this.activeMediaStages.add(projectId);
+    try {
+      return await operation();
+    } catch (error) {
+      const latest = this.projectService.getProject(projectId);
+      if (latest?.status === stage) {
+        const hasFinal = stage === 'aligning_subtitles' &&
+          latest.finalVideoPath && fs.existsSync(latest.finalVideoPath);
+        const reason = error instanceof Error ? error.message : String(error);
+        await this.projectService.saveProject({
+          ...latest,
+          status: hasFinal ? 'done' : 'failed',
+          error: (hasFinal ? '已保留成片，字幕未完成：' : '后处理未完成：') + reason,
+          updatedAt: Date.now(),
+        }, true, 'statusOnly');
+      }
+      throw error;
+    } finally {
+      this.activeMediaStages.delete(projectId);
+    }
+  }
+
   public async concatProject(
     projectId: string,
     options: { allowPartial?: boolean; autoTrimSilence?: boolean } = {},
+  ): Promise<VideoProject> {
+    return this.runMediaStage(projectId, 'concatenating',
+      () => this.concatProjectInternal(projectId, options));
+  }
+
+  private async concatProjectInternal(
+    projectId: string,
+    options: { allowPartial?: boolean; autoTrimSilence?: boolean },
   ): Promise<VideoProject> {
     const project = this.projectService.getProject(projectId);
     if (!project) {
@@ -840,6 +889,7 @@ export class MediaBatchCoordinator {
     const concatRes = await concatVideoClips({
       clips,
       outputPath,
+      targetAspectRatio: project.aspectRatio,
       strategy: settings.concatStrategy,
       ffmpegPath: resolvedBins.ffmpegPath ?? undefined,
       ffprobePath: resolvedBins.ffprobePath ?? undefined,
@@ -1033,7 +1083,7 @@ export class MediaBatchCoordinator {
             seg.videoPath,
             seg.segmentText,
             project.languageId,
-            { autoUseMmsVerify: false },
+            { autoUseMmsVerify: false, signal: AbortSignal.timeout(30_000) },
           );
           if (vadSignals.hasVad && vadSignals.vadIslands.length > 0) {
             const refined = refineEdgeTrimWithVad({
@@ -1107,6 +1157,14 @@ export class MediaBatchCoordinator {
   public async alignProjectSubtitles(
     projectId: string,
     options: { presetId?: string; forceOverwrite?: boolean; auto?: boolean } = {},
+  ): Promise<VideoProject> {
+    return this.runMediaStage(projectId, 'aligning_subtitles',
+      () => this.alignProjectSubtitlesInternal(projectId, options));
+  }
+
+  private async alignProjectSubtitlesInternal(
+    projectId: string,
+    options: { presetId?: string; forceOverwrite?: boolean; auto?: boolean },
   ): Promise<VideoProject> {
     const project = this.projectService.getProject(projectId);
     if (!project) {

@@ -1,3 +1,4 @@
+import { getSegmentSpeechQaMeta } from '../../lib/speech-qa.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -108,7 +109,6 @@ export interface UnifiedInspectorDockProps {
     segmentId: string,
     req?: RerunSegmentRequest,
   ) => Promise<void>;
-  onApproveSegment?: (projectId: string, segmentId: string) => Promise<void>;
   onAutoTrimSilence: (projectId: string) => Promise<void>;
   onOpenPath: (targetPath: string) => Promise<void>;
   // Mode B (Subtitle Cue) callbacks — drive single master clock in Col 5
@@ -161,54 +161,16 @@ function formatShortSec(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(3)}s`;
 }
 
-function getSegmentSpeechQaBadgeMeta(seg: VideoSegment): {
-  label: string;
-  badgeClass: string;
-} | null {
-  const report = seg.speechQaReport;
-  if (seg.speechQaStatus === 'retrying') {
-    const count = Math.max(1, seg.qaRetryCount ?? 1);
-    return {
-      label: `语音质检重跑 x${count}`,
-      badgeClass: 'border-amber-200 bg-amber-50 text-amber-800',
-    };
-  }
-  if (
-    seg.speechQaStatus === 'failed' ||
-    report?.status === 'truncated' ||
-    report?.status === 'missing_speech'
-  ) {
-    return {
-      label: '语音待核查',
-      badgeClass: 'border-red-200 bg-red-50 text-red-700',
-    };
-  }
-  if (report?.severity === 'warn' || report?.status === 'warn' || seg.speechQaStatus === 'warn') {
-    const isAccentWarn =
-      report?.reasonCodes?.includes('moderate_alignment_confidence') ||
-      report?.reasonCodes?.includes('trailing_speech_unaligned');
-    return {
-      label: isAccentWarn ? '疑似走音待复听' : '轻度预警',
-      badgeClass: 'border-amber-200 bg-amber-50 text-amber-700',
-    };
-  }
-  if (seg.speechQaStatus === 'passed' || report?.passed) {
-    return {
-      label: '语音完整',
-      badgeClass: 'border-emerald-200 bg-emerald-50 text-emerald-700',
-    };
-  }
-  return null;
-}
-
 function formatSpeechQaReasonCode(code: string): string {
   switch (code) {
+    case 'analysis_unavailable':
+      return '语音分析不可用';
     case 'no_speech_detected':
       return '未检测到有效人声';
     case 'speech_cutoff_at_eof':
-      return '句尾贴边截断';
+      return '疑似句尾截断';
     case 'low_speech_coverage':
-      return '语音覆盖率过低';
+      return '语音时长明显偏短';
     case 'low_alignment_confidence':
       return 'MMS对齐置信度低';
     case 'moderate_alignment_confidence':
@@ -216,12 +178,12 @@ function formatSpeechQaReasonCode(code: string): string {
     case 'trailing_speech_unaligned':
       return '尾句未对齐/疑似错读';
     case 'duration_shortfall_cutoff':
-      return '实际时长不足致截断';
+      return '视频短于目标时长';
     case 'fast_speaker_marginal_coverage':
     case 'fast_speaker_high_confidence':
-      return '高置信快语速放行';
+      return '语速较快，对齐良好';
     case 'borderline_speech_coverage':
-      return '覆盖率偏临界';
+      return '语音时长略短';
     case 'applied_duration_clamped':
       return '模型时长受限';
     default:
@@ -253,7 +215,6 @@ export function UnifiedInspectorDock({
   onPatchSegment,
   onApplySegmentPrompt,
   onRerunSegment,
-  onApproveSegment,
   onAutoTrimSilence,
   onOpenPath,
   onSelectCue,
@@ -284,7 +245,6 @@ export function UnifiedInspectorDock({
   const [promptDraft, setPromptDraft] = useState('');
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [rerunningSegmentId, setRerunningSegmentId] = useState<string | null>(null);
-  const [approvingSegmentId, setApprovingSegmentId] = useState<string | null>(null);
   const [playTriggerSeq, setPlayTriggerSeq] = useState(0);
   const [batchPromptOpen, setBatchPromptOpen] = useState(false);
   const [batchScope, setBatchScope] = useState<
@@ -414,7 +374,7 @@ export function UnifiedInspectorDock({
   );
   const activeSegRetrying = Boolean(
     activeSegment &&
-      (activeSegment.retryCount > 0 ||
+      (activeSegment.retryCount > 0 || Boolean(activeSegment.pageRetryCount || activeSegment.audioRetryCount) ||
         activeSegment.speechQaStatus === 'retrying' ||
         (activeSegment.failoverNote && activeSegment.failoverNote.trim().length > 0)),
   );
@@ -491,16 +451,6 @@ export function UnifiedInspectorDock({
       });
     } finally {
       setRerunningSegmentId(null);
-    }
-  };
-
-  const handleApproveActiveSegment = async () => {
-    if (!activeSegment || !onApproveSegment) return;
-    setApprovingSegmentId(activeSegment.id);
-    try {
-      await onApproveSegment(project.id, activeSegment.id);
-    } finally {
-      setApprovingSegmentId(null);
     }
   };
 
@@ -762,7 +712,7 @@ export function UnifiedInspectorDock({
                         className={`rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${activeSegMeta.badgeClass}`}
                       >
                         {activeSegMeta.label}
-                        {activeSegment.status === 'polling' &&
+                        {(activeSegment.status === 'polling' || activeSegment.status === 'downloading') &&
                           activeSegment.progress > 0 &&
                           activeSegment.progress < 100 &&
                           ` ${Math.round(activeSegment.progress)}%`}
@@ -812,7 +762,7 @@ export function UnifiedInspectorDock({
                     );
                   })()}
                   {(() => {
-                    const qaMeta = getSegmentSpeechQaBadgeMeta(activeSegment);
+                    const qaMeta = getSegmentSpeechQaMeta(activeSegment);
                     if (!qaMeta) return null;
                     return (
                       <span
@@ -836,26 +786,6 @@ export function UnifiedInspectorDock({
                     <Sparkles className="h-3 w-3" />
                     <span>自动去静音</span>
                   </button>
-                  {activeSegment.status === 'needs_check' &&
-                    Boolean(activeSegment.videoPath) &&
-                    !activeSegWaitingOrRunning &&
-                    onApproveSegment && (
-                      <button
-                        type="button"
-                        data-testid="dock-approve-segment-btn"
-                        disabled={isProjectBusy || approvingSegmentId === activeSegment.id}
-                        onClick={() => void handleApproveActiveSegment()}
-                        title="试听核查无误后，采纳此保留成片为就绪"
-                        className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border border-emerald-300 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-55"
-                      >
-                        {approvingSegmentId === activeSegment.id ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Check className="h-3 w-3" />
-                        )}
-                        <span>采纳本段</span>
-                      </button>
-                    )}
                   <button
                     type="button"
                     data-testid="dock-rerun-segment-btn"
@@ -1305,7 +1235,7 @@ export function UnifiedInspectorDock({
 
               {/* Speech QA & Silence Trim Metrics Card */}
               {(() => {
-                const qaBadge = getSegmentSpeechQaBadgeMeta(activeSegment);
+                const qaBadge = getSegmentSpeechQaMeta(activeSegment);
                 const report = activeSegment.speechQaReport;
                 const rawMs = activeSegment.actualDurationMs ?? 0;
                 const headCut = Math.max(0, activeSegment.trimStartMs ?? 0);
@@ -1331,7 +1261,7 @@ export function UnifiedInspectorDock({
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5 font-semibold text-slate-800">
                         <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
-                        <span>语音完整性与静音质检</span>
+                        <span>文案与音频核对</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1">
                         {qaBadge && (
@@ -1344,7 +1274,7 @@ export function UnifiedInspectorDock({
                         {(activeSegment.qaRetryCount ?? 0) > 0 &&
                           activeSegment.speechQaStatus !== 'retrying' && (
                             <span className="font-mono-tabular rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                              语音质检重跑 x{activeSegment.qaRetryCount}
+                              补跑记录 ×{activeSegment.qaRetryCount}
                             </span>
                           )}
                         {hasTrim && (
@@ -1363,14 +1293,14 @@ export function UnifiedInspectorDock({
                       <>
                         <div className="grid grid-cols-2 gap-1.5 rounded bg-slate-50 p-1.5 text-[10.5px]">
                           <div>
-                            <span className="text-slate-500">有效语音 / 预期：</span>
+                            <span className="text-slate-500">有效语音 / 文案预估：</span>
                             <span className="font-mono-tabular font-semibold text-slate-800">
                               {Math.round(report.activeSpeechMs)} /{' '}
                               {Math.round(report.expectedSpeechMs)} ms
                             </span>
                           </div>
                           <div>
-                            <span className="text-slate-500">覆盖率：</span>
+                            <span className="text-slate-500">实际 / 预期时长比：</span>
                             <span className="font-mono-tabular font-semibold text-slate-800">
                               {Math.round(report.speechCoverageRatio * 100)}%
                             </span>
@@ -1419,6 +1349,9 @@ export function UnifiedInspectorDock({
                         {report.summary && (
                           <div className="text-[10.5px] leading-snug text-slate-600">
                             {report.summary}
+                            {activeSegment.status === 'ready' && report.severity !== 'ok' && (
+                              <div className="mt-1 font-medium">已保留视频，可直接合并。请试听后决定是否重跑。</div>
+                            )}
                           </div>
                         )}
                       </>

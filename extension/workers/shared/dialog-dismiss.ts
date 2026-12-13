@@ -4,6 +4,7 @@
  * Enforces gate-first checks and destructive-action blocklist invariants.
  * CRITICAL: Zero `document`/`window`/`MutationObserver`/`setInterval` at top-level evaluation.
  */
+import { ACCESS_DENIED_RE, SENSITIVE_DIALOG_RE, generationLimitKind, DISMISS_ONLY_RE } from '../../../src/shared/browser-prompts.js';
 import {
   closestSelSafe,
   fastYield,
@@ -19,6 +20,7 @@ import {
 } from './dom-runtime.js';
 import {
   BANNER_HINT_RE,
+  AUTH_ERROR_RE,
   CONSENT_CHECKBOX_RE,
   CROP_DIALOG_BUTTON_RE,
   DESTRUCTIVE_ACTION_RE,
@@ -206,7 +208,7 @@ export async function dismissBenignDialogs(
       }
 
       const dlgText = stripLegalFooterText(String(dlg.textContent || ''));
-      if (hasActiveCaptchaChallengeFrame() || GATE_ERROR_RE.test(dlgText)) {
+      if (hasActiveCaptchaChallengeFrame() || GATE_ERROR_RE.test(dlgText) || AUTH_ERROR_RE.test(dlgText)) {
         options.checkGate();
         return { dismissedCount, actions };
       }
@@ -523,20 +525,13 @@ export async function dismissBenignDialogs(
       }
 
       // (h) Generic benign dialog fallback (Flow & Vids)
-      if (
-        options.platform === 'flow' &&
-        queryAllSafe(dlg, 'button, [role="button"]').some((b) => isDisabledButton(b)) &&
-        /(?:terms|policy|privacy|agreement|隐私|隱私|条款|條款|协议|協議)/i.test(dlgText)
-      ) {
-        await scrollDialogToBottom(dlg);
-      }
-      if (options.platform === 'flow') {
-        await checkConsentBoxes(dlg, dlgText);
-      }
-
+      // Keep account, payment and destructive confirmations out of generic consent handling.
+      if (ACCESS_DENIED_RE.test(dlgText) || generationLimitKind(dlgText) ||
+          /(?:insufficient credits|积分不足|積分不足)/i.test(dlgText)) continue;
+      const sensitive = SENSITIVE_DIALOG_RE.test(dlgText);
       const btns = queryAllSafe(dlg, 'button, [role="button"]') as HTMLElement[];
       let targetBtn: HTMLElement | undefined;
-      if (options.platform === 'flow' && options.acceptCropSave && /(?:crop|aspect|裁剪|裁切)/i.test(dlgText)) {
+      if (!sensitive && options.platform === 'flow' && options.acceptCropSave && /(?:crop|aspect|裁剪|裁切)/i.test(dlgText)) {
         targetBtn = btns.find((btn) => {
           if (!isSafeClickableBtn(btn)) return false;
           const info = getControlLabel(btn);
@@ -549,8 +544,7 @@ export async function dismissBenignDialogs(
           const info = getControlLabel(btn);
           if (/^(?:previous|上一步)$/i.test(info.cleanText)) return false;
           return (
-            SAFE_DIALOG_BUTTON_RE.test(info.cleanText) ||
-            SAFE_DIALOG_BUTTON_RE.test(info.aria) ||
+            DISMISS_ONLY_RE.test(info.cleanText || info.aria) ||
             hasClassSafe(btn, 'close-button') ||
             hasClassSafe(btn, 'close-btn') ||
             hasClassSafe(btn, 'header-close-btn') ||
@@ -623,7 +617,7 @@ export async function dismissBenignDialogs(
           hasClassSafe(b, 'close-button') ||
           info.iconTxt === 'close' ||
           SAFE_CLOSE_ARIA_RE.test(info.aria) ||
-          SAFE_DIALOG_BUTTON_RE.test(info.cleanText)
+          DISMISS_ONLY_RE.test(info.cleanText)
         );
       }) as HTMLElement | undefined;
       if (explicitBannerBtn) {
@@ -661,8 +655,7 @@ export async function dismissBenignDialogs(
           if (!isSafeClickableBtn(b)) return false;
           const info = getControlLabel(b);
           return (
-            SAFE_DIALOG_BUTTON_RE.test(info.cleanText) ||
-            SAFE_DIALOG_BUTTON_RE.test(info.aria) ||
+            DISMISS_ONLY_RE.test(info.cleanText || info.aria) ||
             SAFE_CLOSE_ARIA_RE.test(info.aria)
           );
         }) as HTMLElement | undefined;

@@ -10,7 +10,6 @@ import {
   type GenerationDriverInput,
   type GenerationDriverResult,
 } from './flow-driver.js';
-import type { DismissPopupsResult } from './popup-dismiss.js';
 import { attachCdpSubmissionSessionCapture } from './shared/cdp-network-capture.js';
 import {
   VIDS_DEFAULT_DURATION_SEC,
@@ -29,7 +28,6 @@ import {
   buildVidsCheckImagePreviewScript,
   buildVidsCheckPromptTextScript,
   buildVidsClickAddImageScript,
-  buildVidsDismissPopupsScript,
   buildVidsFocusAndClearPromptScript,
   buildVidsInjectPromptScript,
   buildVidsInspectSubmitButtonScript,
@@ -42,10 +40,10 @@ import {
   buildVidsSnapshotScript,
   buildVidsStartFrameDropPointScript,
   buildVidsUploadTriggerScript,
-  buildVidsWaitAndSubmitScript,
 } from './vids/vids-scripts.js';
 import {
   executeVidsSubmitPhase,
+  inspectVidsDialogs,
   type VidsBaselineSnapshot,
 } from './vids/vids-submit-session.js';
 
@@ -77,7 +75,6 @@ export {
   buildVidsSnapshotScript,
   buildVidsStartFrameDropPointScript,
   buildVidsUploadTriggerScript,
-  buildVidsWaitAndSubmitScript,
 } from './vids/vids-scripts.js';
 
 /**
@@ -120,6 +117,11 @@ export interface VidsScanReadyClipsResult {
   url: string;
   cards: VidsScannedClipCard[];
   errorCount: number;
+}
+
+function isExplicitRejection(result: { httpStatus?: number; errorCode?: string }): boolean {
+  return result.errorCode === 'VIDS_GENERATION_FAILED' ||
+    result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 429;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -299,6 +301,7 @@ export class VidsAutomationDriver implements AutomationDriver {
     let openedTempTabId: number | null = null;
     let email: string | null = null;
     let hasSubmitted = false;
+    let preserveTab = false;
 
     try {
       if (input.useTempTab) {
@@ -315,57 +318,18 @@ export class VidsAutomationDriver implements AutomationDriver {
       const session = new CdpSessionRelay(this.transport, input.clientId, activeTabId);
       return await session.withAttached(async (cdp) => {
         const netCapture = await attachCdpSubmissionSessionCapture<FailoverCode>(cdp, {
-          isTargetUrl: isVidsNetworkUrl,
+          isTargetUrl: url => hasSubmitted && isVidsNetworkUrl(url),
           classifyHttpError: classifyVidsHttpError,
           maxTrackedRequests: 256,
         });
 
-        let clickAttemptStarted = false;
-        let observedPostRequest = false;
-        const postReqIds = new Set<string>();
-        const offReq = cdp.on('Network.requestWillBeSent', (params) => {
-          if (!clickAttemptStarted) return;
-          const req = params['request'] as Record<string, unknown> | undefined;
-          const reqId = params['requestId'];
-          const url = typeof req?.['url'] === 'string' ? req['url'] : '';
-          const method = typeof req?.['method'] === 'string' ? req['method'].toUpperCase() : '';
-          if (method === 'POST' && isVidsNetworkUrl(url) && typeof reqId === 'string') {
-            postReqIds.add(reqId);
-            observedPostRequest = true;
-          }
-        });
-
         try {
           // 0. Dismiss benign popups/welcome modals first (gate-safe)
-          const preDismiss = await cdp
-            .evaluate<DismissPopupsResult>(buildVidsDismissPopupsScript())
-            .catch(() => null);
-          if (preDismiss?.gateDetected === 'verification') {
+          const dialogError = await inspectVidsDialogs(cdp);
+          if (dialogError) {
             return {
-              ok: false,
-              email,
-              creditsBefore: null,
-              creditsAfter: null,
-              mediaId: null,
-              downloadUrl: null,
-              downloadedFilePath: null,
-              failoverCode: 'unusual_activity',
-              error: 'Google Vids reported verification check',
-              tempTabId: openedTempTabId,
-            };
-          }
-          if (preDismiss?.gateDetected === 'auth') {
-            return {
-              ok: false,
-              email,
-              creditsBefore: null,
-              creditsAfter: null,
-              mediaId: null,
-              downloadUrl: null,
-              downloadedFilePath: null,
-              failoverCode: 'auth_expired',
-              error: 'Google Vids login session expired',
-              tempTabId: openedTempTabId,
+              ...dialogError, email, creditsBefore: null, creditsAfter: null,
+              mediaId: null, downloadUrl: null, downloadedFilePath: null, tempTabId: openedTempTabId,
             };
           }
 
@@ -401,7 +365,11 @@ export class VidsAutomationDriver implements AutomationDriver {
             if (!probe?.authRedirect && probe?.inEditor === false) {
               throw new Error('Google Vids tab could not enter an editable /videos/d/ document');
             }
-            await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
+            const afterNavigation = await inspectVidsDialogs(cdp);
+            if (afterNavigation) {
+              return { ...afterNavigation, email, creditsBefore: null, creditsAfter: null,
+                mediaId: null, downloadUrl: null, downloadedFilePath: null, tempTabId: openedTempTabId };
+            }
           }
 
           email = probe?.email ?? null;
@@ -444,13 +412,8 @@ export class VidsAutomationDriver implements AutomationDriver {
             validatedStartPath,
             clampedDurationSec,
             focusEmulated: netCapture.isFocusEmulated(),
-            onClickAttempt: () => {
-              clickAttemptStarted = true;
-            },
-            hasNetworkActivity: () => observedPostRequest || netCapture.getFailover() !== null,
-            onSubmittedClick: () => {
-              hasSubmitted = true;
-            },
+            onClickAttempt: () => { hasSubmitted = preserveTab = true; },
+            getSubmitFailure: () => netCapture.getFailover(),
           });
           if (!submitRes.ok) {
             return {
@@ -461,7 +424,9 @@ export class VidsAutomationDriver implements AutomationDriver {
               mediaId: null,
               downloadUrl: null,
               downloadedFilePath: null,
-              alreadySubmitted: false,
+              alreadySubmitted: hasSubmitted && !isExplicitRejection(submitRes),
+              assignedClientId: input.clientId, assignedTabId: activeTabId,
+              httpStatus: submitRes.httpStatus,
               ...(submitRes.errorCode ? { errorCode: submitRes.errorCode } : {}),
               ...(submitRes.failoverCode ? { failoverCode: submitRes.failoverCode } : {}),
               error: submitRes.error,
@@ -489,10 +454,11 @@ export class VidsAutomationDriver implements AutomationDriver {
                 email,
                 creditsBefore: null,
                 creditsAfter: null,
-                mediaId: null,
+                mediaId: submitRes.baseline.acceptedGenerationId ?? null,
                 downloadUrl: null,
                 downloadedFilePath: null,
                 appliedDurationSec: actualAppliedDurationSec,
+                alreadySubmitted: true,
                 failoverCode: netFail.code,
                 httpStatus: netFail.httpStatus,
                 error: netFail.reason,
@@ -558,6 +524,7 @@ export class VidsAutomationDriver implements AutomationDriver {
             mediaId: readyMediaId,
           });
 
+          preserveTab = false;
           input.onProgress?.({ stage: 'ready', progress: 100, message: 'Google Vids clip downloaded' });
           return {
             ok: true,
@@ -573,8 +540,6 @@ export class VidsAutomationDriver implements AutomationDriver {
             tempTabId: openedTempTabId,
           };
         } finally {
-          offReq();
-          postReqIds.clear();
           await netCapture.dispose();
         }
       });
@@ -595,7 +560,7 @@ export class VidsAutomationDriver implements AutomationDriver {
         tempTabId: openedTempTabId,
       };
     } finally {
-      if (openedTempTabId !== null) {
+      if (openedTempTabId !== null && !preserveTab) {
         await this.transport
           .sendCommand(input.clientId, 'tabs.closeTemp', { tabId: openedTempTabId }, 5_000)
           .catch(() => undefined);
@@ -618,6 +583,7 @@ export class VidsAutomationDriver implements AutomationDriver {
     let email: string | null = input.knownEmail ?? null;
     let currentPageUrl = input.knownPageUrl ?? '';
     let hasSubmitted = false;
+    let preserveTab = false;
     let submittedAt = 0;
     let actualAppliedDurationSec = clampedDurationSec;
 
@@ -694,8 +660,9 @@ export class VidsAutomationDriver implements AutomationDriver {
       }
 
       // 2. Short scoped CDP attach ONLY for sidebar prep, settings, upload, prompt inject & submit.
-      //    Event-driven capture window waits at most `submitCaptureWindowMs` for confirmed POST/error,
+      // Keep a short window for delayed generation endpoint errors, never for submit acceptance.
       //    then detaches CDP + focus emulation IMMEDIATELY before long generation polling!
+      let receiptObserved = false;
       let baseline: VidsBaselineSnapshot = {
         genIds: [],
         videoSrcs: [],
@@ -712,46 +679,9 @@ export class VidsAutomationDriver implements AutomationDriver {
         error: string;
       } | null>(async (cdp) => {
         const netCapture = await attachCdpSubmissionSessionCapture<FailoverCode>(cdp, {
-          isTargetUrl: isVidsNetworkUrl,
+          isTargetUrl: url => hasSubmitted && isVidsNetworkUrl(url),
           classifyHttpError: classifyVidsHttpError,
           maxTrackedRequests: 128,
-        });
-
-        let clickAttemptStarted = false;
-        let observedPostRequest = false;
-        let confirmedPostResponse = false;
-        const postRequestIds = new Set<string>();
-
-        const offReq = cdp.on('Network.requestWillBeSent', (params) => {
-          if (!clickAttemptStarted) return;
-          const req = params['request'] as Record<string, unknown> | undefined;
-          const reqId = params['requestId'];
-          const url = typeof req?.['url'] === 'string' ? req['url'] : '';
-          const method = typeof req?.['method'] === 'string' ? req['method'].toUpperCase() : '';
-          if (method === 'POST' && isVidsNetworkUrl(url) && typeof reqId === 'string') {
-            postRequestIds.add(reqId);
-            observedPostRequest = true;
-          }
-        });
-
-        const offResp = cdp.on('Network.responseReceived', (params) => {
-          const reqId = params['requestId'];
-          const resp = params['response'] as Record<string, unknown> | undefined;
-          if (typeof reqId !== 'string' || !resp) return;
-          const url = typeof resp['url'] === 'string' ? resp['url'] : '';
-          const status = typeof resp['status'] === 'number' ? resp['status'] : 0;
-          if (!isVidsNetworkUrl(url)) return;
-          if (
-            postRequestIds.has(reqId) &&
-            (status === 200 || status === 401 || status === 403 || status === 429 || status >= 500)
-          ) {
-            confirmedPostResponse = true;
-          } else if (
-            clickAttemptStarted &&
-            (status === 401 || status === 403 || status === 429 || status >= 500)
-          ) {
-            confirmedPostResponse = true;
-          }
         });
 
         try {
@@ -772,32 +702,31 @@ export class VidsAutomationDriver implements AutomationDriver {
                 .catch(() => null);
             },
             onClickAttempt: () => {
-              clickAttemptStarted = true;
+              hasSubmitted = preserveTab = true;
+              submittedAt = Date.now();
             },
-            hasNetworkActivity: () =>
-              observedPostRequest || confirmedPostResponse || netCapture.getFailover() !== null,
-            onSubmittedClick: (ts) => {
-              hasSubmitted = true;
-              submittedAt = ts;
-            },
+            getSubmitFailure: () => netCapture.getFailover(),
+            onSubmittedClick: (ts) => { submittedAt = ts; },
           });
 
           if (!submitRes.ok) {
             return {
               ...(submitRes.failoverCode ? { failoverCode: submitRes.failoverCode } : {}),
               ...(submitRes.errorCode ? { errorCode: submitRes.errorCode } : {}),
+              httpStatus: submitRes.httpStatus,
               error: submitRes.error,
             };
           }
 
           baseline = submitRes.baseline;
+          receiptObserved = true;
           actualAppliedDurationSec = submitRes.appliedDurationSec ?? clampedDurationSec;
 
           if (submitCaptureWindowMs > 0) {
             const captureDeadline = Date.now() + submitCaptureWindowMs;
             while (Date.now() < captureDeadline) {
               await netCapture.flushPendingBodies();
-              if (netCapture.getFailover() !== null || confirmedPostResponse) {
+              if (netCapture.getFailover() !== null) {
                 break;
               }
               await sleep(Math.min(50, Math.max(5, captureDeadline - Date.now())));
@@ -814,9 +743,6 @@ export class VidsAutomationDriver implements AutomationDriver {
           }
           return null;
         } finally {
-          offReq();
-          offResp();
-          postRequestIds.clear();
           await netCapture.dispose();
         }
       });
@@ -827,11 +753,11 @@ export class VidsAutomationDriver implements AutomationDriver {
           email,
           creditsBefore: null,
           creditsAfter: null,
-          mediaId: null,
+          mediaId: baseline.acceptedGenerationId ?? null,
           downloadUrl: null,
           downloadedFilePath: null,
           appliedDurationSec: actualAppliedDurationSec,
-          alreadySubmitted: hasSubmitted,
+          alreadySubmitted: receiptObserved || (hasSubmitted && !isExplicitRejection(submitPhaseFailure)),
           assignedClientId: input.clientId,
           assignedTabId: activeTabId,
           submittedAt: submittedAt || null,
@@ -846,7 +772,7 @@ export class VidsAutomationDriver implements AutomationDriver {
       input.onSubmitted?.({
         email,
         pageUrl: currentPageUrl,
-        mediaId: null,
+        mediaId: baseline.acceptedGenerationId ?? null,
       });
       input.onSubmissionTelemetry?.({
         email,
@@ -865,6 +791,7 @@ export class VidsAutomationDriver implements AutomationDriver {
       let selfHealAttempted = false;
 
       const pollParams = {
+        acceptedGenerationId: baseline.acceptedGenerationId,
         baselineGenIds: baseline.genIds,
         baselineVideoSrcs: baseline.videoSrcs,
         baselineFailedCount: baseline.failedCount,
@@ -926,7 +853,7 @@ export class VidsAutomationDriver implements AutomationDriver {
                 },
                 input.signal,
               );
-              activeTabId = handle.tabId;
+              if (handle.tabId !== activeTabId) throw pollErr;
               continue;
             } catch {
               // Fall through to structured error return below.
@@ -964,7 +891,7 @@ export class VidsAutomationDriver implements AutomationDriver {
           };
         }
 
-        if (poll?.ready && poll.url) {
+        if (poll?.ready && poll.url && (!baseline.acceptedGenerationId || poll.mediaId === baseline.acceptedGenerationId)) {
           readyUrl = poll.url;
           readyMediaId = poll.mediaId ?? `vids_${input.segmentId}`;
           break;
@@ -1041,6 +968,7 @@ export class VidsAutomationDriver implements AutomationDriver {
         mediaId: readyMediaId,
       });
 
+      preserveTab = false;
       input.onProgress?.({ stage: 'ready', progress: 100, message: 'Google Vids clip downloaded' });
       return {
         ok: true,
@@ -1091,7 +1019,7 @@ export class VidsAutomationDriver implements AutomationDriver {
         tempTabId: openedTempTabId,
       };
     } finally {
-      if (openedTempTabId !== null) {
+      if (openedTempTabId !== null && !preserveTab) {
         await this.transport
           .sendCommand(input.clientId, 'tabs.closeTemp', { tabId: openedTempTabId }, 5_000)
           .catch(() => undefined);

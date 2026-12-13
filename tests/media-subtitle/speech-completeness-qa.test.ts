@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { countBurmeseSyllables } from '../../src/domain/language-packs/myanmar.js';
 import {
   evaluateSpeechCompletenessFromMetrics,
+  speechReviewText,
   extractEdgeSilenceMetrics,
   unalignedTailRatio,
 } from '../../src/infrastructure/media/speech-completeness-qa.js';
@@ -86,6 +87,18 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
       expect(content).not.toMatch(/silero-vad/);
       expect(content).not.toMatch(/mms-aligner/);
     }
+  });
+
+  it('ignores emoji sequences for speech QA without dropping Burmese marks or spoken digits', () => {
+    expect(speechReviewText('👍🏽၁၂🇲🇲မင်္ဂလာပါ👩‍💻❤️ 40')).toBe('၁၂မင်္ဂလာပါ 40');
+    expect(speechReviewText('🎤 1️⃣')).toBe('');
+    const sample = { languageId: 'my', targetDurationSec: 8, clipDurationMs: 8000,
+      speechOnsetMs: 200, speechOffsetMs: 7500, vadSpeechMs: 5000, hasVad: true, trailingSilenceMs: 500, lastVadSpeechEndMs: 7500,
+      alignmentConfidence: 0.2, unalignedTrailingRatio: 0, evaluatedAt: 1 };
+    const text = buildBurmeseTextWithSyllables(26);
+    const withEmoji = evaluateSpeechCompletenessFromMetrics({ ...sample, scriptText: '🔥' + text + '✅' });
+    expect(withEmoji).toEqual(evaluateSpeechCompletenessFromMetrics({ ...sample, scriptText: text }));
+    expect(withEmoji).toMatchObject({ severity: 'warn', passed: true });
   });
 
   it('passes empirical healthy Burmese clips seg_001 and seg_005', () => {
@@ -293,6 +306,19 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
     expect(shortSilent.reasonCodes).toContain('no_speech_detected');
   });
 
+  it('keeps marginal coverage on either side of 58% without corroborating cutoff evidence', () => {
+    for (const vadSpeechMs of [2750, 2800]) {
+      const result = evaluateSpeechCompletenessFromMetrics({
+        scriptText: buildBurmeseTextWithSyllables(23), languageId: 'my', targetDurationSec: 8,
+        clipDurationMs: 8000, speechOnsetMs: 400, speechOffsetMs: 5300, trailingSilenceMs: 2700,
+        vadSpeechMs, lastVadSpeechEndMs: 5300, hasVad: true,
+        alignmentConfidence: 0.36, unalignedTrailingRatio: 0,
+      });
+      expect(result.passed).toBe(true);
+      expect(result.status).toBe('warn');
+    }
+  });
+
   it('fails low_speech_coverage when half a sentence is missing even with long trailing silence', () => {
     const halfMissing = evaluateSpeechCompletenessFromMetrics({
       scriptText: buildBurmeseTextWithSyllables(30), // expected 6667ms
@@ -435,12 +461,11 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
       expect(evaluateSpeechCompletenessFromMetrics({
         ...profile, unalignedTrailingRatio: unalignedTailRatio([...cues.slice(0, -1),
           { ...weak, qa: { ...weak.qa, flags: ['unaligned'] } }]),
-      }).passed).toBe(false);
+      })).toMatchObject({ status: 'warn', passed: true });
     }
   });
 
   it('decouples MMS alignmentConfidence & unalignedTrailingRatio from coverage/EOF and surfaces warn band cleanly', () => {
-    // 1. Garbled/BGM-masked clip with 98% coverage but collapsed MMS 0.42 & trailing 1.0 must FAIL QA
     const garbledFullLength = evaluateSpeechCompletenessFromMetrics({
       scriptText: buildBurmeseTextWithSyllables(14),
       languageId: 'my',
@@ -456,15 +481,12 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
       unalignedTrailingRatio: 1,
       evaluatedAt: 1000,
     });
-    expect(garbledFullLength.passed).toBe(false);
-    expect(garbledFullLength.status).toBe('truncated');
-    expect(garbledFullLength.severity).toBe('fail');
+    expect(garbledFullLength.passed).toBe(true);
+    expect(garbledFullLength.status).toBe('warn');
+    expect(garbledFullLength.severity).toBe('warn');
     expect(garbledFullLength.reasonCodes).toContain('low_alignment_confidence');
     expect(garbledFullLength.reasonCodes).toContain('trailing_speech_unaligned');
-    expect(garbledFullLength.summary).toContain('疑似发音走音');
-
-    // 2. Mild borderline MMS 0.46 (>= 0.45 severe floor, < 0.55) with clean ending (< 0.50)
-    //    and healthy coverage (>= 0.78) falls into warn band instead of burning 2x credits
+    expect(garbledFullLength.summary).toContain('建议复听');
     const mildCleanBorderline = evaluateSpeechCompletenessFromMetrics({
       scriptText: buildBurmeseTextWithSyllables(30),
       languageId: 'my',
@@ -483,10 +505,9 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
     expect(mildCleanBorderline.passed).toBe(true);
     expect(mildCleanBorderline.status).toBe('warn');
     expect(mildCleanBorderline.severity).toBe('warn');
-    expect(mildCleanBorderline.reasonCodes).toContain('moderate_alignment_confidence');
+    expect(mildCleanBorderline.reasonCodes).toContain('low_alignment_confidence');
 
-    // 3. Corroborated borderline MMS 0.48 with unalignedTrailingRatio >= 0.50 MUST still fail QA
-    const corroboratedBorderlineFail = evaluateSpeechCompletenessFromMetrics({
+    const borderlineWithUnalignedTail = evaluateSpeechCompletenessFromMetrics({
       scriptText: buildBurmeseTextWithSyllables(30),
       languageId: 'my',
       targetDurationSec: 8,
@@ -501,9 +522,9 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
       unalignedTrailingRatio: 0.5,
       evaluatedAt: 1000,
     });
-    expect(corroboratedBorderlineFail.passed).toBe(false);
-    expect(corroboratedBorderlineFail.status).toBe('truncated');
-    expect(corroboratedBorderlineFail.reasonCodes).toContain('low_alignment_confidence');
+    expect(borderlineWithUnalignedTail.passed).toBe(true);
+    expect(borderlineWithUnalignedTail.status).toBe('warn');
+    expect(borderlineWithUnalignedTail.reasonCodes).toContain('low_alignment_confidence');
 
     // 4. Borderline MMS 0.60 (< 0.68 warn ceiling) flags warn band for manual review
     const warnPronunciation = evaluateSpeechCompletenessFromMetrics({
@@ -525,5 +546,15 @@ describe('Speech-completeness QA evaluator & Electron ONNX isolation', () => {
     expect(warnPronunciation.status).toBe('warn');
     expect(warnPronunciation.severity).toBe('warn');
     expect(warnPronunciation.reasonCodes).toContain('moderate_alignment_confidence');
+
+    const cleanFullSpeech = evaluateSpeechCompletenessFromMetrics({
+      scriptText: buildBurmeseTextWithSyllables(24), languageId: 'my', targetDurationSec: 8,
+      clipDurationMs: 8000, speechOnsetMs: 600, speechOffsetMs: 5780, trailingSilenceMs: 2220,
+      vadSpeechMs: 5140, lastVadSpeechEndMs: 5780, hasVad: true, alignmentConfidence: 0.6694,
+      unalignedTrailingRatio: 0, evaluatedAt: 1000,
+    });
+    expect(cleanFullSpeech.severity).toBe('ok');
+    expect(cleanFullSpeech.alignmentConfidence).toBeCloseTo(0.6694);
+
   });
 });

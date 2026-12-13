@@ -3,7 +3,7 @@
 一款离线优先、面向 **Google Flow / Google Vids 批量视频制片** 与 **多语种离线强制对齐字幕** 的跨平台桌面工作台（Electron 44 + React 19 + TypeScript 5.9 + Node 24 内置 `node:sqlite`）。
 
 应用内包含两个完全独立、零干扰的横向工作区：
-1. **视频制片（Page 1）**：多源导入图片与文案（手动新建、本地图片与目录拖拽、Google Drive / Google Photos 链接、Google 表格 / Excel 剪贴板批量导入）→ 可调语速/音节预算自动分句与时长分桶 → 提示词模板渲染与多账号积分预算 → 多浏览器集群并行生成（Google Flow + Google Vids）→ 语音完整性质检（VAD/MMS-FA）与自动重跑 → 首尾长静音智能裁切 → 智能双模 FFmpeg 拼接 → 片段锚定离线字幕对齐与 SRT 导出 → 一键送入「批量对字幕」。
+1. **视频制片（Page 1）**：多源导入图片与文案（手动新建、本地图片与目录拖拽、Google Drive / Google Photos 链接、Google 表格 / Excel 剪贴板批量导入）→ 可调语速/音节预算自动分句与时长分桶 → 提示词模板渲染与多账号积分预算 → 多浏览器集群并行生成（Google Flow + Google Vids）→ 语音核对（VAD/MMS-FA）与可选的漏读补跑 → 首尾长静音智能裁切 → 智能双模 FFmpeg 拼接 → 片段锚定离线字幕对齐与 SRT 导出 → 一键送入「批量对字幕」。
 2. **批量对字幕（Page 2）**：独立的多语种（内置缅甸语 `my` + 可插拔 `LanguagePack`）离线音视频批量对字幕工作台，支持 Google 表格/文档粘贴、Zawgyi 自动转 Unicode、字幕预设与发音词典、多语种 TTS 朗读试听、暗房音频波形与独立播放头精调（`-50ms` / `+50ms`、拖拽边缘、单条/整行锁定、`Ctrl+Z` 撤销）及批量 SRT 导出。
 
 ---
@@ -41,8 +41,11 @@
 - 内置可编辑积分单价矩阵，并在每次跑图前后比对真实余额差值给出校准建议。
 
 ### 4. 一键批量流水线、语音质检与智能双模拼接
-- **一键批量执行**：勾选多个项目后一键串/并行推进「生成片段 → 质检重跑 → 静音裁切 → 拼接成片 → 对齐字幕 → 导出 SRT」。
-- **语音完整性质检（Speech QA）**：结合 Silero VAD v5 与 Meta MMS-FA 对齐置信度自动检测截断、静音或尾音缺失片段并触发自动重跑。
+- **一键批量执行**会依次生成片段、核对语音、裁切静音、合并视频、对齐字幕并导出 SRT。
+- **黄色提示**表示对齐置信度偏低、语速异常或语音分析不可用。仅核对时忽略表情符号，保留原文和视频，继续合并。
+- **红色提示**表示未检测到有效人声、语音时长明显不足或疑似截尾。启用补跑时最多补跑一次，可能消耗当前模型的积分。补跑前备份原片，无法调度或补跑中断时优先保留原片。黄红提示都可直接试听，是否再重跑由用户决定。
+- **提交后等待中断**时，重新连接或点击运行会先查找原片。未找到的任务保留待核查状态，批量运行不会直接重新提交。确认浏览器中没有可认领的成片后，再使用单段重跑。
+- **超时与故障恢复**中，单段语音分析超过 30 秒会标黄。单次浏览器生成与下载最多等待 12 分钟，另留 3 秒响应取消。自动对字幕的等待上限按成片时长的 3 倍计算，最短 2 分钟、最长 1 小时。字幕失败时保留成片，可单独重新对齐。合并出错时保留片段，排除错误后可重新合并。
 - **首尾静音自动裁切与单片段精修**：自动检测并裁除片段首尾冗长静音（保留自然气口），支持单片段独立预览、手动调整裁剪区间及单段重跑后自动重拼。
 - **智能双模 FFmpeg 拼接**：无裁剪且规格一致时走无损 `-f concat -c copy -movflags +faststart`；启用裁剪、规格不一致或含无音轨片段时自动切标准重编码并补齐静音轨（支持 `libx264` 及 LGPL `libopenh264` 自动回退）。
 
@@ -79,8 +82,13 @@ npm run typecheck
 # 构建主进程、渲染进程与 MV3 扩展
 npm run build
 
-# 运行全量单元测试与集成测试（Vitest）
-npm test
+# 在项目根目录运行回归测试，集成测试使用模拟浏览器和临时文件
+# PowerShell 下使用 $env:STUDIO_E2E_ROOT = (Get-Location).Path
+export STUDIO_E2E_ROOT="$PWD"
+npm test -- --maxWorkers=3
+
+# 单独检查调度与故障恢复
+npm test -- tests/orchestrator/orchestrator-boundaries.test.ts tests/orchestrator/multi-account-regression-matrix.test.ts tests/orchestrator/orchestrator-qa-batch.test.ts tests/orchestrator/orchestrator.test.ts --maxWorkers=2
 
 # 运行 Electron 端到端冒烟测试（开发态 / 打包态）
 node tests/electron-e2e-smoke.mjs

@@ -36,7 +36,7 @@ import {
   };
   const registry = (root.__FVS_WORKERS__ = root.__FVS_WORKERS__ || {});
   registry[WORKER_KEY] = {
-    version: '1.3.14',
+    version: '1.3.18',
     async call(method: string, params?: unknown) {
       const rawParams =
         params !== null && typeof params === 'object' && !Array.isArray(params)
@@ -121,6 +121,7 @@ import {
             strictModelLock?: boolean;
             requireZeroCredits?: boolean;
             deferClick?: boolean;
+            manual?: boolean;
           },
         );
       }

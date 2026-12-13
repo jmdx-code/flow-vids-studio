@@ -78,6 +78,8 @@ export function formatCooldownRemaining(cooldownUntil: number | null, nowMs = Da
 }
 
 const COOLDOWN_REASON_LABELS: Readonly<Record<string, string>> = {
+  quota_recheck: '配额待复检',
+  access_denied: '缺少使用权限',
   vids_daily_limit: 'Vids今日已满',
   vids_quota_exceeded: 'Vids限流/配额满',
   rate_limit_429: '请求过频(429)',
@@ -113,12 +115,19 @@ export function getCompactServiceErrorLabel(
       return '未登录';
     case 'VERIFICATION_REQUIRED':
       return '需验证';
+    case 'ACCESS_DENIED':
+      return '无权限';
+    case 'RATE_LIMITED':
+      return '限流';
     case 'QUOTA_FULL': {
       const normalizedReason = (cooldownReason ?? '').trim().toLowerCase();
       const text = `${normalizedReason} ${message ?? ''}`;
+      if (/本月配额|monthly/i.test(text)) return '本月已满';
+      if (/本周配额|weekly/i.test(text)) return '本周已满';
+      if (/小时配额|hourly/i.test(text)) return '小时限额';
       if (
         normalizedReason === 'vids_daily_limit' ||
-        /daily[_\s-]?(?:limit|quota)|try\s+again\s+tomorrow|今日配额|今日生成已满|已达今日上限|已達今日上限|已达每日上限/i.test(
+        /daily[_\s-]?(?:limit|quota)|try\s+again\s+tomorrow|今日配额|触发日配额上限|今日生成已满|已达今日上限|已達今日上限|已达每日上限/i.test(
           text,
         )
       ) {

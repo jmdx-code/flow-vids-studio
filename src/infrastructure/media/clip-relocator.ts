@@ -242,7 +242,7 @@ export async function moveFileAtomically(
 }
 
 /** Keep the last version per reason outside the active clips list. */
-export async function archiveClip(file: string, reason: 'manual' | 'qa' | 'previous'): Promise<void> {
+export async function archiveClip(file: string, reason: 'manual' | 'previous'): Promise<void> {
   const parsed = path.parse(file);
   const target = path.join(parsed.dir, 'history', `${parsed.name}.${reason}${parsed.ext}`);
   try {

@@ -571,17 +571,6 @@ export class StudioApiClient {
     );
   }
 
-  public async approveSegment(
-    projectId: string,
-    segmentId: string,
-  ): Promise<VideoProject> {
-    return this.request<VideoProject>(
-      'POST',
-      `/api/projects/${encodeURIComponent(projectId)}/segments/${encodeURIComponent(segmentId)}/approve`,
-      {},
-    );
-  }
-
   public async retryFailedSegments(projectId: string): Promise<VideoProject> {
     const raw = await this.request<unknown>(
       'POST',

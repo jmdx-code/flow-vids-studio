@@ -392,6 +392,7 @@ describe('Vids S3-S6: Cooldown Grading, Platform Isolation, Registry Sync & Auto
   });
 
   it('S5: BrowserServiceRegistry preserves runtime errors on reconcileAll until cooldown expires, and reloadBrowserTab targets degraded Vids tab', async () => {
+    let quotaAtStartup = false;
     const tabs: ExtensionTabSummary[] = [
       {
         tabId: 101,
@@ -452,6 +453,9 @@ describe('Vids S3-S6: Cooldown Grading, Platform Isolation, Registry Sync & Auto
         }
         if (command === 'tabWorker.call') {
           const wk = String(payload['workerKey'] ?? '');
+          if (quotaAtStartup && wk === 'studio--vids') {
+            return { ok: false, code: 'QUOTA_FULL', error: "You've reached your monthly limit. Wait until Jan 1 at 9 PM for limits to reset" };
+          }
           return {
             ok: true,
             result:
@@ -474,6 +478,16 @@ describe('Vids S3-S6: Cooldown Grading, Platform Isolation, Registry Sync & Auto
 
     await registry.toggle('ext-s5', 'flow', true);
     await registry.toggle('ext-s5', 'vids', true);
+
+    quotaAtStartup = true;
+    const limited = await registry.recheck('ext-s5', 'vids');
+    expect(limited.errorCode).toBe('QUOTA_FULL');
+    expect(limited.message).toContain('本月配额已满');
+    expect(limited.message).toContain('Jan 1 at 9 PM');
+    expect(limited.cooldownUntil).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(registry.getServicesForClient('ext-s5').flow.status).toBe('ready');
+    quotaAtStartup = false;
+    await registry.recheck('ext-s5', 'vids');
 
     // Report runtime QUOTA_FULL on Vids with future cooldownUntil
     const futureCooldown = Date.now() + 60 * 60_000;
@@ -986,5 +1000,37 @@ describe('Vids S3-S6: Cooldown Grading, Platform Isolation, Registry Sync & Auto
     expect(unblock.anyRunnableIgnoringCooldown).toBe(true);
     expect(unblock.shortestCooldownMs).not.toBeNull();
     expect(unblock.shortestCooldownMs!).toBeGreaterThan(50 * 60_000);
+
+    // Missing Vids permission is scoped to this service. A valid Flow session must stay usable.
+    ledger.clearCooldown('dual@example.com', 'vids');
+    await segmentExec.handleSegmentFailure({
+      projectId: 'proj-s6', segmentId: 'seg-s6-1', email: 'dual@example.com', clientId: 'client-dual',
+      result: {
+        ok: false, email: 'dual@example.com', creditsBefore: null, creditsAfter: null, mediaId: null,
+        downloadUrl: null, downloadedFilePath: null, failoverCode: 'access_denied',
+        errorCode: 'ACCESS_DENIED', error: 'You do not have permission to use this feature',
+      },
+      abortedByStop: false, cooldownMs: 15 * 60_000,
+    });
+    const denied = registry.getServicesForClient('client-dual');
+    expect(denied.vids.errorCode).toBe('ACCESS_DENIED');
+    expect(denied.vids.message).toContain('使用权限');
+    expect(ledger.isInCooldown('dual@example.com', Date.now(), 'vids')).toBe(true);
+    expect(ledger.isInCooldown('dual@example.com', Date.now(), 'flow')).toBe(false);
+    expect(denied.flow.status).toBe('ready');
+
+    // Even a new account error cannot authorize a second click after a receipt.
+    await segmentExec.handleSegmentFailure({
+      projectId: 'proj-s6', segmentId: 'seg-s6-1', email: 'dual@example.com', clientId: 'client-dual',
+      result: {
+        ok: false, email: 'dual@example.com', creditsBefore: null, creditsAfter: null, mediaId: 'job-123',
+        downloadUrl: null, downloadedFilePath: null, failoverCode: 'rate_limited',
+        errorCode: 'RATE_LIMITED', error: 'Too many requests', alreadySubmitted: true,
+      },
+      abortedByStop: false, cooldownMs: 15 * 60_000,
+    });
+    expect(projects.get('proj-s6')!.segments[0]).toMatchObject({
+      status: 'needs_check', awaitingClaim: true, assignedClientId: 'client-dual', mediaId: 'job-123',
+    });
   });
 });

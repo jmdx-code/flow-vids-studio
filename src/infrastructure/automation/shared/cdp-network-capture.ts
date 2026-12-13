@@ -46,7 +46,8 @@ export async function attachCdpSubmissionSessionCapture<TCode extends string = s
 
   const offJsDialog = cdp.on('Page.javascriptDialogOpening', (params) => {
     const dialogType = String(params['type'] ?? '').toLowerCase();
-    const accept = dialogType !== 'beforeunload';
+    // Never affirm a site-defined confirm/prompt or consent to leaving the editor.
+    const accept = dialogType === 'alert';
     void cdp.send('Page.handleJavaScriptDialog', { accept }).catch(() => undefined);
   });
 

@@ -1,3 +1,5 @@
+import { parseVidsQuotaMessage } from './vids-parsers.js';
+import { generationLimitKind } from '../../../shared/browser-prompts.js';
 import type { AspectRatio } from '../../../shared/platform-models.js';
 import type { CdpSessionRelay } from '../../bridge/cdp-session-relay.js';
 import type { FailoverCode, GenerationDriverInput } from '../flow-driver.js';
@@ -16,7 +18,6 @@ import {
   buildVidsSnapshotScript,
   buildVidsStartFrameDropPointScript,
   buildVidsUploadTriggerScript,
-  buildVidsWaitAndSubmitScript,
 } from './vids-scripts.js';
 
 export interface VidsBaselineSnapshot {
@@ -24,6 +25,8 @@ export interface VidsBaselineSnapshot {
   videoSrcs: string[];
   failedCount: number;
   failedTexts?: string[];
+  generatingCount?: number;
+  acceptedGenerationId?: string | null;
   alertTexts?: string[];
 }
 
@@ -35,7 +38,7 @@ export interface VidsSubmitPhaseOptions {
   skipInitialDismiss?: boolean;
   takeBaseline?: () => Promise<VidsBaselineSnapshot | null>;
   onClickAttempt?: () => void;
-  hasNetworkActivity?: () => boolean;
+  getSubmitFailure?: () => { code: FailoverCode; reason: string; httpStatus?: number } | null;
   onSubmittedClick?: (submittedAt: number) => void;
 }
 
@@ -50,6 +53,7 @@ export type VidsSubmitPhaseOutcome =
   | {
       ok: false;
       failoverCode?: FailoverCode;
+      httpStatus?: number;
       errorCode?: string;
       error: string;
     };
@@ -59,6 +63,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 interface SubmitButtonInspectResult {
+  aspectMismatch?: boolean;
   ready?: boolean;
   visible?: boolean;
   disabled?: boolean;
@@ -73,7 +78,34 @@ interface PostClickVerifyResult {
   accepted?: boolean;
   failed?: boolean;
   errorText?: string;
+  generationId?: string;
+  ambiguous?: boolean;
   reason?: string;
+}
+
+export async function inspectVidsDialogs(
+  cdp: CdpSessionRelay,
+): Promise<Extract<VidsSubmitPhaseOutcome, { ok: false }> | null> {
+  const dialog = await cdp.evaluate<DismissPopupsResult>(buildVidsDismissPopupsScript())
+    .catch(() => null);
+  if (!dialog) throw new Error('Vids 无法核查页面弹窗，未确认提交状态');
+  switch (dialog?.gateDetected) {
+    case 'verification':
+      return { ok: false, failoverCode: 'unusual_activity', error: 'Google Vids reported verification check' };
+    case 'auth':
+      return { ok: false, failoverCode: 'auth_expired', error: 'Google Vids login session expired' };
+    case 'access':
+      return { ok: false, failoverCode: 'access_denied', errorCode: 'ACCESS_DENIED', error: '当前账号缺少 Vids 使用权限' };
+    case 'limit': {
+      const error = dialog.detail || 'Vids 配额受限';
+      const kind = generationLimitKind(error);
+      return { ok: false, failoverCode: kind === 'rate_limit' ? 'rate_limited' : 'vids_quota_exceeded',
+        errorCode: kind === 'daily' ? 'DAILY_LIMIT' : kind === 'rate_limit' ? 'RATE_LIMITED' : 'QUOTA_FULL',
+        error };
+    }
+    default:
+      return null;
+  }
 }
 
 /**
@@ -87,24 +119,11 @@ export async function executeVidsSubmitPhase(
 ): Promise<VidsSubmitPhaseOutcome> {
   const { input, validatedStartPath, clampedDurationSec, focusEmulated } = options;
 
+  const checkGate = () => inspectVidsDialogs(cdp);
+  input.signal?.throwIfAborted();
   if (!options.skipInitialDismiss) {
-    const preDismiss = await cdp
-      .evaluate<DismissPopupsResult>(buildVidsDismissPopupsScript())
-      .catch(() => null);
-    if (preDismiss?.gateDetected === 'verification') {
-      return {
-        ok: false,
-        failoverCode: 'unusual_activity',
-        error: 'Google Vids reported verification check',
-      };
-    }
-    if (preDismiss?.gateDetected === 'auth') {
-      return {
-        ok: false,
-        failoverCode: 'auth_expired',
-        error: 'Google Vids login session expired',
-      };
-    }
+    const gate = await checkGate();
+    if (gate) return gate;
   }
 
   // 1. Open AI video sidebar, choose Animate vs Create tab, clear previous prompt/image
@@ -113,15 +132,15 @@ export async function executeVidsSubmitPhase(
     progress: 0,
     message: 'Preparing Google Vids prompt box',
   });
-  const prep = await cdp.evaluate<{ ok: boolean; sidebarOpen: boolean }>(
+  const prep = await cdp.evaluate<{ ok: boolean; sidebarOpen: boolean; error?: string }>(
     buildVidsPrepareSidebarScript(validatedStartPath !== null),
   );
   if (!prep?.ok) {
-    throw new Error('Google Vids prompt editor is not ready');
+    throw new Error(prep?.error ?? 'Google Vids prompt editor is not ready');
   }
 
   // 2. Configure aspect ratio & clamped 3..10s duration slider and verify readback
-  const settingsRes = await cdp
+  const configure = () => cdp
     .evaluate<{
       ok?: boolean;
       applied?: boolean;
@@ -136,11 +155,13 @@ export async function executeVidsSubmitPhase(
       }),
     );
 
-  if (
-    settingsRes &&
-    (settingsRes.skipped === true || settingsRes.ok === false || settingsRes.applied === false)
-  ) {
-    throw new Error(settingsRes.error ?? 'Failed to configure Google Vids generation settings');
+  let settingsRes = await configure();
+  if (settingsRes?.appliedAspectRatio && settingsRes.appliedAspectRatio !== input.aspectRatio) {
+    settingsRes = await configure();
+  }
+  if (!settingsRes || settingsRes.skipped === true || settingsRes.ok === false ||
+      settingsRes.applied === false || (settingsRes.appliedAspectRatio && settingsRes.appliedAspectRatio !== input.aspectRatio)) {
+    throw new Error(settingsRes?.error ?? 'Failed to configure Google Vids generation settings');
   }
 
   const appliedDurationSec =
@@ -154,6 +175,8 @@ export async function executeVidsSubmitPhase(
       : null;
 
   // 3. Upload optional start frame ONLY (endAssetPath is never uploaded for Vids)
+  const previewReady = async () => (await cdp.evaluate<{ previewReady: boolean }>(
+    buildVidsCheckImagePreviewScript()).catch(() => null))?.previewReady === true;
   if (validatedStartPath !== null) {
     input.onProgress?.({
       stage: 'uploading',
@@ -210,43 +233,13 @@ export async function executeVidsSubmitPhase(
       }
     }
 
-    let previewReady = false;
-    const firstDeadline = Date.now() + 7_000;
-    while (Date.now() <= firstDeadline) {
-      await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
-      const previewState = await cdp
-        .evaluate<{ previewReady?: boolean } | null>(buildVidsCheckImagePreviewScript())
-        .catch(() => null);
-      if (!previewState || typeof previewState.previewReady !== 'boolean' || previewState.previewReady) {
-        previewReady = true;
-        break;
-      }
-      await sleep(500);
-    }
-
-    if (!previewReady) {
-      await cdp.dispatchNativeFileDrag(
-        [validatedStartPath],
-        dropPoint?.x ?? 1120,
-        dropPoint?.y ?? 360,
-        { preserveFocusEmulation: focusEmulated },
-      );
-      const retryDeadline = Date.now() + 8_000;
-      while (Date.now() <= retryDeadline) {
-        await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
-        const previewState = await cdp
-          .evaluate<{ previewReady?: boolean } | null>(buildVidsCheckImagePreviewScript())
-          .catch(() => null);
-        if (!previewState || typeof previewState.previewReady !== 'boolean' || previewState.previewReady) {
-          previewReady = true;
-          break;
-        }
-        await sleep(500);
-      }
-    }
-
-    if (!previewReady) {
-      throw new Error('Google Vids start frame image failed to attach');
+    const deadline = Date.now() + 15_000;
+    while (!await previewReady()) {
+      input.signal?.throwIfAborted();
+      const gate = await checkGate();
+      if (gate) return gate;
+      if (Date.now() >= deadline) throw new Error('Vids 首帧上传未确认，未提交');
+      await sleep(400);
     }
   }
 
@@ -265,134 +258,94 @@ export async function executeVidsSubmitPhase(
     await sleep(120);
   }
 
-  const promptCheck = await cdp
-    .evaluate<{ hasText?: boolean } | null>(buildVidsCheckPromptTextScript())
-    .catch(() => null);
-
-  if (!promptCheck?.hasText) {
-    const promptRes = await cdp.evaluate<{ ok: boolean; error?: string }>(
-      buildVidsInjectPromptScript(input.renderedPrompt),
-    );
-    if (!promptRes?.ok) {
-      throw new Error(promptRes?.error ?? 'Failed to inject prompt into Google Vids');
-    }
+  const matchesPrompt = async () => (await cdp.evaluate<{ matched?: boolean }>(
+    buildVidsCheckPromptTextScript(input.renderedPrompt)).catch(() => null))?.matched === true;
+  if (!await matchesPrompt()) {
+    const injected = await cdp.evaluate<{ ok: boolean }>(buildVidsInjectPromptScript(input.renderedPrompt));
+    await sleep(120);
+    if (!injected?.ok || !await matchesPrompt()) throw new Error('Vids 文案回读不一致，未提交');
   }
 
-  await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
+  const preSubmitGate = await checkGate();
+  if (preSubmitGate) return preSubmitGate;
 
-  // 5. Snapshot baseline generations right before submit
-  let baseline: VidsBaselineSnapshot = {
-    genIds: [],
-    videoSrcs: [],
-    failedCount: 0,
-    failedTexts: [],
-    alertTexts: [],
-  };
-  if (options.takeBaseline) {
-    const customBase = await options.takeBaseline();
-    if (customBase) {
-      baseline = customBase;
+  // 5. Wait for the button before taking the submit baseline.
+  const inspectExpr = buildVidsInspectSubmitButtonScript(input.aspectRatio);
+  let initialInspect = await cdp.evaluate<SubmitButtonInspectResult | null>(inspectExpr);
+  if (initialInspect?.aspectMismatch) {
+    const corrected = await configure();
+    if (!corrected?.ok || corrected.appliedAspectRatio !== input.aspectRatio) {
+      throw new Error(corrected?.error ?? initialInspect.error);
     }
-  } else {
-    const domBase = await cdp
-      .evaluate<{ genIds: string[]; videoSrcs: string[]; failedCount: number }>(
-        buildVidsSnapshotScript(),
-      )
-      .catch(() => null);
-    if (domBase) {
-      baseline = domBase;
-    }
+    initialInspect = await cdp.evaluate<SubmitButtonInspectResult | null>(inspectExpr);
   }
 
-  // 6. Trigger generation via trusted CDP physical mouse click & verify acceptance (mark submitted ONLY after confirmed)
-  const inspectExpr = buildVidsInspectSubmitButtonScript();
-  const initialInspect = await cdp.evaluate<SubmitButtonInspectResult | null>(inspectExpr);
-
-  if (
-    initialInspect &&
-    typeof initialInspect.ready === 'boolean' &&
-    typeof initialInspect.visible === 'boolean' &&
-    typeof initialInspect.disabled === 'boolean'
-  ) {
-    let readyInspect: SubmitButtonInspectResult | null = initialInspect;
-    if (!readyInspect.ready) {
-      const btnDeadline = Date.now() + 8_000;
-      while (Date.now() <= btnDeadline) {
-        await sleep(400);
-        await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
-        readyInspect = await cdp.evaluate<SubmitButtonInspectResult | null>(inspectExpr);
-        if (readyInspect?.ready) break;
+  let readyInspect = initialInspect;
+  const btnDeadline = Date.now() + (validatedStartPath ? 15_000 : 8_000);
+  while (!readyInspect?.ready && Date.now() < btnDeadline) {
+    input.signal?.throwIfAborted();
+    await sleep(400);
+    const gate = await checkGate();
+    if (gate) return gate;
+    readyInspect = await cdp.evaluate<SubmitButtonInspectResult | null>(inspectExpr);
+  }
+  if (!readyInspect?.ready || !readyInspect.cx || !readyInspect.cy) {
+    throw new Error(readyInspect?.error ?? 'Google Vids generate button is disabled or missing');
+  }
+  // 6. Snapshot baseline generations right before submit
+  const observed = options.takeBaseline
+    ? await options.takeBaseline()
+    : await cdp.evaluate<VidsBaselineSnapshot>(buildVidsSnapshotScript());
+  if (!observed || !Array.isArray(observed.genIds) || !Array.isArray(observed.videoSrcs) ||
+      !Number.isInteger(observed.failedCount)) {
+    throw new Error('Vids 无法读取提交前的历史记录，未提交');
+  }
+  const baseline = { ...observed };
+  const verifyExpr = buildVidsPostClickVerifyScript(baseline);
+  input.signal?.throwIfAborted();
+  await input.beforeSubmit?.();
+  await cdp.dispatchTrustedMouseClick(readyInspect.cx, readyInspect.cy, {
+    preserveFocusEmulation: true,
+    beforePress: async (session, x, y) => {
+      input.signal?.throwIfAborted();
+      if (!await matchesPrompt()) throw new Error('Vids 提交前文案已变化，未提交');
+      if (validatedStartPath && !(await previewReady())) throw new Error('Vids 提交前首帧缺失，未提交');
+      const point = await session.evaluate<SubmitButtonInspectResult>(inspectExpr);
+      if (!point?.ready || !point.cx || !point.cy || Math.abs(point.cx - x) > 3 || Math.abs(point.cy - y) > 3) {
+        throw new Error('Vids 生成按钮已移位或被遮挡，未提交');
       }
-    }
-
-    if (!readyInspect?.ready || !readyInspect.cx || !readyInspect.cy) {
-      throw new Error(readyInspect?.error ?? 'Google Vids generate button is disabled or missing');
-    }
-
-    const verifyAfterClick = async (): Promise<{ accepted: boolean; failed: boolean }> => {
-      const verifyExpr = buildVidsPostClickVerifyScript(baseline);
-      const deadline = Date.now() + 2_500;
-      while (Date.now() <= deadline) {
-        if (options.hasNetworkActivity?.()) {
-          return { accepted: true, failed: false };
-        }
-        const v = await cdp.evaluate<PostClickVerifyResult | null>(verifyExpr).catch(() => null);
-        if (v?.failed) {
-          return { accepted: true, failed: true };
-        }
-        if (v?.accepted) {
-          return { accepted: true, failed: false };
-        }
-        await sleep(150);
-      }
-      return {
-        accepted: Boolean(options.hasNetworkActivity?.()),
-        failed: false,
-      };
-    };
-
-    const performTrustedClick = async (cx: number, cy: number): Promise<void> => {
+      input.signal?.throwIfAborted();
       options.onClickAttempt?.();
-      await cdp.dispatchTrustedMouseClick(cx, cy);
-      if (focusEmulated) {
-        await cdp
-          .send('Emulation.setFocusEmulationEnabled', { enabled: true })
-          .catch(() => undefined);
-      }
-    };
+    },
+  });
 
-    await performTrustedClick(readyInspect.cx, readyInspect.cy);
-    let verified = await verifyAfterClick();
-
-    if (!verified.accepted) {
-      await cdp.evaluate(buildVidsDismissPopupsScript()).catch(() => null);
-      const retryInspect = await cdp
-        .evaluate<SubmitButtonInspectResult | null>(inspectExpr)
-        .catch(() => null);
-      if (retryInspect?.ready && retryInspect.cx && retryInspect.cy) {
-        await performTrustedClick(retryInspect.cx, retryInspect.cy);
-        verified = await verifyAfterClick();
-      }
+  // No second press. Network activity, a cleared editor and a disabled button are not receipts.
+  const deadline = Date.now() + 8_000;
+  let accepted = false;
+  do {
+    input.signal?.throwIfAborted();
+    const network = options.getSubmitFailure?.();
+    if (network) return { ok: false, failoverCode: network.code, error: network.reason, httpStatus: network.httpStatus };
+    const v = await cdp.evaluate<PostClickVerifyResult | null>(verifyExpr).catch(() => null);
+    if (v?.failed) {
+      const error = v.errorText || 'Vids 生成失败';
+      return { ok: false, error, failoverCode: parseVidsQuotaMessage(error).failoverCode,
+        errorCode: 'VIDS_GENERATION_FAILED' };
     }
-
-    if (!verified.accepted) {
-      return {
-        ok: false,
-        errorCode: 'VIDS_SUBMIT_NOT_ACCEPTED',
-        error:
-          'Google Vids generate button click was not accepted (button remained idle with no generation or network activity)',
-      };
+    if (v?.ambiguous) break;
+    if (v?.accepted && (v.reason === 'new_generation_card' || v.reason === 'generation_started')) {
+      baseline.acceptedGenerationId = v.generationId ?? null;
+      accepted = true;
+      break;
     }
-  } else {
-    options.onClickAttempt?.();
-    const clicked = await cdp.evaluate<{ ok: boolean; error?: string }>(
-      buildVidsWaitAndSubmitScript(),
-    );
-    if (!clicked?.ok) {
-      throw new Error(clicked?.error ?? 'Failed to click Google Vids generate button');
-    }
+    await sleep(200);
+  } while (Date.now() < deadline);
+  if (!accepted) {
+    const gate = await checkGate();
+    if (gate) return gate;
+    return { ok: false, errorCode: 'VIDS_SUBMIT_UNCERTAIN',
+      error: '已点击生成，尚未确认唯一任务，将查找原片，不重复点击' };
   }
-
   const submittedAt = Date.now();
   options.onSubmittedClick?.(submittedAt);
   return {

@@ -1,3 +1,4 @@
+import { VIDS_ALERT_ERROR_RE, VIDS_GENERATION_ID_RE } from '../../../shared/browser-prompts.js';
 import type { AspectRatio } from '../../../shared/platform-models.js';
 import { buildDismissPopupsScript } from '../popup-dismiss.js';
 import {
@@ -6,6 +7,11 @@ import {
 } from './vids-parsers.js';
 
 const VIDS_VISIBLE_FILTER_FN = `
+  const generationId = el => {
+    const value = String(el.getAttribute('data-generation-id') || '').trim();
+    return el.tagName !== 'BUTTON' && ${VIDS_GENERATION_ID_RE}.test(value) ? value : null;
+  };
+  const VIDS_ALERT_SELECTOR = '[role="alert"], .docs-gm-snackbar, .appsElementsStackingSnackbarContainer, .appsDocsAiGenerativeaiVideoUiSidebarWizQuotaBanner';
   const isVisibleNode = (el) => {
     if (!el || !el.isConnected) return false;
     if (el.classList && el.classList.contains('templates-view-container-hidden')) return false;
@@ -81,7 +87,7 @@ export function buildVidsProbeScript(): string {
 
     const bannerTexts = [];
     const errorNodes = document.querySelectorAll(
-      '[role="alert"], .appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailErrorMessage, .docs-gm-snackbar, .appsElementsStackingSnackbarContainer, .appsDocsAiGenerativeaiVideoUiSidebarWizQuotaBanner'
+      VIDS_ALERT_SELECTOR
     );
     for (const node of errorNodes) {
       if (!isVisibleNode(node)) continue;
@@ -211,12 +217,17 @@ export function buildVidsPrepareSidebarScript(hasStartImage: boolean): string {
       await sleep(250);
     }
 
-    const removeImgBtn = document.querySelector(
-      'button.removeInputButtonButton, .removeInputButtonContainer button, button[aria-label*="Remove" i], button[aria-label="移除图片"], button[aria-label="移除圖片"]'
-    );
-    if (removeImgBtn && isVisibleNode(removeImgBtn)) {
-      removeImgBtn.click();
-      await sleep(250);
+    const inputImages = () => Array.from(document.querySelectorAll(
+      'img.inputPreviewItemPreview, .inputPreviewItemPreviewContainer img'
+    )).filter(isVisibleNode);
+    if (inputImages().length) {
+      const remove = Array.from(document.querySelectorAll(
+        'button.removeInputButtonButton, .removeInputButtonContainer button'
+      )).find(btn => !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' &&
+        (isVisibleNode(btn) || isVisibleNode(btn.closest('.removeInputButtonContainer'))));
+      if (remove) remove.click();
+      for (let i = 0; i < 15 && inputImages().length; i++) await sleep(120);
+      if (inputImages().length) return { ok: false, error: '上次的首帧未移除，未提交' };
     }
 
     const editor = document.querySelector(
@@ -229,6 +240,22 @@ export function buildVidsPrepareSidebarScript(hasStartImage: boolean): string {
     };
   })()`;
 }
+
+const VIDS_ASPECT_READBACK = `
+  const portraitRe = /(竖屏|豎屏|直向|直式|9:16|Portrait)/i;
+  const landscapeRe = /(横屏|橫屏|横向|橫向|橫式|16:9|Landscape)/i;
+  const readAspect = (el) => {
+    const label = String(el?.getAttribute('aria-label') || '') + ' ' + String(el?.textContent || '');
+    if (portraitRe.test(label)) return '9:16';
+    if (landscapeRe.test(label)) return '16:9';
+    return null;
+  };
+  const findSettingsBtn = () => Array.from(document.querySelectorAll(
+    'button[data-idom-class*="MenubuttonGenerationSettingsButton"], ' +
+    'button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonGenerationSettingsButton, ' +
+    'button[aria-label^="生成设置"], button[aria-label^="生成設定"], button[aria-label^="Generation settings" i]'
+  )).find(isVisibleNode);
+`;
 
 /**
  * Pure DOM script to configure Vids aspect ratio (`9:16` / `16:9`) and duration slider
@@ -247,12 +274,7 @@ export function buildVidsSettingsScript(params: {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     ${VIDS_VISIBLE_FILTER_FN}
 
-    const findSettingsBtn = () =>
-      document.querySelector(
-        'button[data-idom-class*="MenubuttonGenerationSettingsButton"], ' +
-        'button.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonGenerationSettingsButton, ' +
-        'button[aria-label^="生成设置"], button[aria-label^="生成設定"], button[aria-label^="Generation settings" i]'
-      );
+    ${VIDS_ASPECT_READBACK}
 
     const settingsBtn = findSettingsBtn();
     if (!settingsBtn) {
@@ -317,37 +339,6 @@ export function buildVidsSettingsScript(params: {
     let appliedAspectRatio = null;
     let appliedDurationSec = null;
 
-    const portraitRe = /(竖屏|豎屏|直向|直式|9:16|Portrait)/i;
-    const landscapeRe = /(横屏|橫屏|横向|橫向|橫式|16:9|Landscape)/i;
-    const targetAspectRe = wantPortrait ? portraitRe : landscapeRe;
-
-    const radioGroup = popover.querySelector(
-      'div[role="radiogroup"][aria-label="宽高比"], ' +
-      'div[role="radiogroup"][aria-label="寬高比"], ' +
-      'div[role="radiogroup"][aria-label*="Aspect ratio" i], ' +
-      '.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonSelectionButtonGroup[role="radiogroup"], ' +
-      '.appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewMenubuttonsMenubuttonAspectRatioButtonGroup'
-    );
-    const aspectBtns = Array.from(
-      (radioGroup || popover).querySelectorAll('button[role="radio"]')
-    );
-    const labelOfBtn = (b) =>
-      String(b.textContent || '') + ' ' + String(b.getAttribute('aria-label') || '');
-    const targetAspectBtn = aspectBtns.find((b) => targetAspectRe.test(labelOfBtn(b)));
-    if (targetAspectBtn) {
-      if (targetAspectBtn.getAttribute('aria-checked') !== 'true') {
-        targetAspectBtn.click();
-        changed = true;
-        await sleep(220);
-      }
-    }
-    const checkedAspectBtn = aspectBtns.find((b) => b.getAttribute('aria-checked') === 'true');
-    if (checkedAspectBtn) {
-      const lbl = labelOfBtn(checkedAspectBtn);
-      if (portraitRe.test(lbl)) appliedAspectRatio = '9:16';
-      else if (landscapeRe.test(lbl)) appliedAspectRatio = '16:9';
-    }
-
     const sliderInput = popover.querySelector(
       'input.javascriptMaterialdesignGm3WizSlider-slider__input[type="range"], input[type="range"][role="slider"], input[type="range"]'
     );
@@ -407,6 +398,19 @@ export function buildVidsSettingsScript(params: {
       }
     }
 
+    // Duration changes can remount the popover. Search all visible groups,
+    // since the first radio group may belong to resolution or model.
+    const expected = wantPortrait ? '9:16' : '16:9';
+    const aspectButtons = () => Array.from((findOpenPopover() || popover)
+      .querySelectorAll('[role="radio"],button[aria-pressed]')).filter(isVisibleNode);
+    const selected = (b) => b.getAttribute('aria-checked') === 'true' || b.getAttribute('aria-pressed') === 'true';
+    const target = aspectButtons().find((b) => readAspect(b) === expected);
+    if (target && !selected(target) && !target.disabled && target.getAttribute('aria-disabled') !== 'true') {
+      target.click();
+      changed = true;
+      await sleep(250);
+    }
+    appliedAspectRatio = readAspect(aspectButtons().find((b) => selected(b) && readAspect(b)));
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
     await sleep(160);
     if (findOpenPopover()) {
@@ -414,16 +418,17 @@ export function buildVidsSettingsScript(params: {
       await sleep(150);
     }
 
-    const pillTextAfter = String(settingsBtn.textContent || '').replace(/\\s+/g, ' ').trim();
+    const currentPill = findSettingsBtn();
+    const pillTextAfter = String(currentPill?.textContent || '').replace(/\\s+/g, ' ').trim();
     if (pillTextAfter && pillTextAfter !== pillTextBefore) {
       changed = true;
     }
     if (appliedDurationSec === null) {
       appliedDurationSec = parseDurationFromPill(pillTextAfter) ?? parseDurationFromPill(pillTextBefore) ?? targetDuration;
     }
-    if (!appliedAspectRatio) {
-      if (portraitRe.test(pillTextAfter)) appliedAspectRatio = '9:16';
-      else if (landscapeRe.test(pillTextAfter)) appliedAspectRatio = '16:9';
+    appliedAspectRatio = readAspect(currentPill) ?? appliedAspectRatio;
+    if (appliedAspectRatio !== expected) {
+      return { ok: false, applied: false, appliedAspectRatio, error: 'Vids 画幅未切换至 ' + expected + '，已停止本次提交' };
     }
 
     return {
@@ -450,53 +455,19 @@ export function buildVidsDismissPopupsScript(): string {
 export function buildVidsCheckImagePreviewScript(): string {
   return `(() => {
     ${VIDS_VISIBLE_FILTER_FN}
-    const img = document.querySelector('img.inputPreviewItemPreview, .inputPreviewItemPreviewContainer img');
-    if (img && isVisibleNode(img)) {
-      const rect = img.getBoundingClientRect();
+    // Only the prompt's input slot counts. Result thumbnails and account icons are never attachments.
+    const images = Array.from(document.querySelectorAll(
+      'img.inputPreviewItemPreview, .inputPreviewItemPreviewContainer img, .videoGenCreationViewFileInputsContainer img'
+    )).filter(isVisibleNode);
+    const ready = images.filter(img => {
       const src = img.currentSrc || img.getAttribute('src') || img.src || '';
-      if (rect.width > 8 && rect.height > 8 && src.length > 10) {
-        return { previewReady: true };
-      }
-    }
-    const containers = Array.from(
-      document.querySelectorAll(
-        '.collapsiblePromptBoxContainerWithTabs, .videoGenCreationViewFileInputsContainer, .appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarSidebarContent, .appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarWideSideSheet',
-      ),
-    );
-    for (const root of containers) {
-      if (!isVisibleNode(root)) continue;
-      const imgs = Array.from(root.querySelectorAll('img'));
-      for (const candidate of imgs) {
-        if (!isVisibleNode(candidate)) continue;
-        const r = candidate.getBoundingClientRect();
-        if (r.width < 20 || r.height < 20) continue;
-        const src = (candidate.currentSrc || candidate.getAttribute('src') || candidate.src || '').toLowerCase();
-        if (
-          src.length > 10 &&
-          !src.includes('inspirationgallery') &&
-          !src.includes('flow_alert_sphere') &&
-          !src.includes('googleusercontent.com/a/') &&
-          !src.includes('likeness') &&
-          !src.includes('gstatic.com/s/i/')
-        ) {
-          return { previewReady: true };
-        }
-      }
-      const removeBtn = root.querySelector(
-        'button.removeInputButtonButton, .removeInputButtonContainer button, button[aria-label*="移除图片"], button[aria-label*="移除圖片"], button[aria-label*="Remove" i]',
-      );
-      if (removeBtn && isVisibleNode(removeBtn)) {
-        const br = removeBtn.getBoundingClientRect();
-        if (br.width > 0 && br.height > 0) {
-          return { previewReady: true };
-        }
-      }
-    }
-    return { previewReady: false };
+      return src.length > 10 && img.complete && img.naturalWidth > 8 && img.naturalHeight > 8;
+    });
+    return { previewReady: images.length === 1 && ready.length === 1, count: images.length };
   })()`;
 }
 
-export function buildVidsInspectSubmitButtonScript(): string {
+export function buildVidsInspectSubmitButtonScript(expectedAspect?: AspectRatio): string {
   return `(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     ${VIDS_VISIBLE_FILTER_FN}
@@ -514,10 +485,17 @@ export function buildVidsInspectSubmitButtonScript(): string {
           'button[data-idom-class="collapsiblePromptBoxGenerateButton"], .collapsiblePromptBoxGenerateButton, button[aria-label="生成"], button[aria-label="Generate" i]'
         )
       );
-      return candidates.find((b) => isVisibleNode(b)) || candidates[0] || null;
+      const visible = candidates.filter(isVisibleNode);
+      return visible.find((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true') || visible[0] || candidates[0] || null;
     };
 
     const btn = findBtn();
+    ${VIDS_ASPECT_READBACK}
+    const expected = ${JSON.stringify(expectedAspect ?? null)};
+    const actual = readAspect(findSettingsBtn());
+    if (expected && actual && actual !== expected) {
+      return { ready: false, visible: true, disabled: true, aspectMismatch: true, error: 'Vids 上传后画幅发生变化，未提交' };
+    }
     if (!btn) {
       return {
         ready: false,
@@ -542,12 +520,17 @@ export function buildVidsInspectSubmitButtonScript(): string {
       btn.scrollIntoView({ block: 'center', inline: 'center' });
     }
     const rect = btn.getBoundingClientRect();
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    const hit = document.elementFromPoint?.(cx, cy);
+    if (typeof document.elementFromPoint === 'function' && (!hit || (hit !== btn && !btn.contains(hit)))) {
+      return { ready: false, visible: true, disabled: false, error: 'Vids 生成按钮被遮挡，未提交' };
+    }
     return {
       ready: rect.width > 4 && rect.height > 4,
       visible: true,
       disabled: false,
-      cx: Math.round(rect.left + rect.width / 2),
-      cy: Math.round(rect.top + rect.height / 2),
+      cx, cy,
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
@@ -557,6 +540,7 @@ export function buildVidsInspectSubmitButtonScript(): string {
 export function buildVidsPostClickVerifyScript(baseline: {
   genIds: string[];
   failedCount: number;
+  generatingCount?: number;
   alertTexts?: string[];
 }): string {
   return `(() => {
@@ -577,75 +561,30 @@ export function buildVidsPostClickVerifyScript(baseline: {
 
     const alerts = Array.from(
       document.querySelectorAll(
-        '[role="alert"], .docs-gm-snackbar, .appsElementsStackingSnackbarContainer, .appsDocsAiGenerativeaiVideoUiSidebarWizQuotaBanner'
+        VIDS_ALERT_SELECTOR
       )
     ).filter((el) => isVisibleNode(el));
     for (const alert of alerts) {
       const txt = String(alert.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (txt && !baseAlerts.has(txt) && /(?:limit|quota|上限|配额|配額|policy|违反|429|401|403|50[0234])/i.test(txt)) {
+      if (txt && !baseAlerts.has(txt) && ${VIDS_ALERT_ERROR_RE}.test(txt)) {
         return { accepted: true, failed: true, errorText: txt, reason: 'alert_banner' };
       }
     }
 
     const genCards = Array.from(document.querySelectorAll('[data-generation-id]')).filter((el) => isVisibleNode(el));
-    for (const card of genCards) {
-      const gid = card.getAttribute('data-generation-id');
-      if (gid && !baseGenIds.has(gid)) {
-        return { accepted: true, failed: false, reason: 'new_generation_card' };
-      }
+    const freshIds = [...new Set(genCards.map(card => generationId(card))
+      .filter(id => id && !baseGenIds.has(id)))];
+    if (freshIds.length > 1) return { accepted: false, ambiguous: true };
+    if (freshIds.length === 1) {
+      return { accepted: true, failed: false, reason: 'new_generation_card', generationId: freshIds[0] };
     }
-
-    const hasProgress = Array.from(
-      document.querySelectorAll(
-        '[role="progressbar"], mat-spinner, mat-progress-bar, .appsDocsAiGenerativeaiVideoUiSidebarWizGeneratingvideogenerationthumbnailContainer'
-      )
-    ).some((el) => isVisibleNode(el));
-    if (hasProgress) {
-      return { accepted: true, failed: false, reason: 'progress_indicator' };
+    const pending = Array.from(document.querySelectorAll(
+      '.appsDocsAiGenerativeaiVideoUiSidebarWizGeneratingvideogenerationthumbnailContainer'
+    )).filter(isVisibleNode).length;
+    if (pending > ${baseline.generatingCount ?? 0}) {
+      return { accepted: true, failed: false, reason: 'generation_started' };
     }
-
-    const btn = document.querySelector(
-      'button[data-idom-class="collapsiblePromptBoxGenerateButton"], .collapsiblePromptBoxGenerateButton, button[aria-label="生成"], button[aria-label="Generate" i]'
-    );
-    if (btn && (btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
-      return { accepted: true, failed: false, reason: 'button_busy_disabled' };
-    }
-
-    const editor = document.querySelector(
-      'div.promptTextAreaPromptRichTextInputInternal[contenteditable="true"], [jsname="ZeIRi"][role="textbox"]'
-    );
-    if (editor && String(editor.textContent || '').trim().length === 0) {
-      return { accepted: true, failed: false, reason: 'prompt_cleared' };
-    }
-
     return { accepted: false, failed: false };
-  })()`;
-}
-
-export function buildVidsWaitAndSubmitScript(): string {
-  return `(async () => {
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const container = document.querySelector('.collapsiblePromptBoxContainerWithTabs');
-    const toggleBtn = document.querySelector('button.collapsiblePromptBoxToggleExpansionButton');
-    if (container && !container.classList.contains('collapsiblePromptBoxContainerWithTabsExpanded') && toggleBtn) {
-      toggleBtn.click();
-      await sleep(350);
-    }
-    const findBtn = () =>
-      document.querySelector(
-        'button.collapsiblePromptBoxGenerateButton, button[data-idom-class="collapsiblePromptBoxGenerateButton"], button[aria-label="生成"], button[aria-label="Generate" i]'
-      );
-    for (let i = 0; i < 16; i++) {
-      const btn = findBtn();
-      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-        btn.click();
-        return { ok: true };
-      }
-      await sleep(500);
-    }
-    const btn = findBtn();
-    if (!btn) return { ok: false, error: 'Google Vids generate button not found' };
-    return { ok: false, error: 'Google Vids generate button is disabled' };
   })()`;
 }
 
@@ -669,8 +608,7 @@ export function buildVidsSnapshotScript(): string {
     ${VIDS_VISIBLE_FILTER_FN}
     const PROMO_RE = ${VIDS_PROMO_VIDEO_RE_JS};
     const genIds = Array.from(document.querySelectorAll('[data-generation-id]'))
-      .filter((el) => isVisibleNode(el))
-      .map((el) => el.getAttribute('data-generation-id'))
+      .map(generationId)
       .filter(Boolean);
     const videoSrcs = Array.from(document.querySelectorAll('video'))
       .map((v) => v.currentSrc || v.getAttribute('src') || '')
@@ -678,20 +616,26 @@ export function buildVidsSnapshotScript(): string {
     const failedCount = Array.from(
       document.querySelectorAll('.appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailContainer')
     ).filter((el) => isVisibleNode(el)).length;
-    return { genIds, videoSrcs, failedCount };
+    const generatingCount = Array.from(document.querySelectorAll('.appsDocsAiGenerativeaiVideoUiSidebarWizGeneratingvideogenerationthumbnailContainer')).filter(isVisibleNode).length;
+    const alertTexts = Array.from(document.querySelectorAll(VIDS_ALERT_SELECTOR))
+      .filter(isVisibleNode).map(el => String(el.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+    return { genIds, videoSrcs, failedCount, alertTexts, generatingCount };
   })()`;
 }
 
 export function buildVidsPollScript(baseline: {
   genIds: string[];
   videoSrcs: string[];
+  acceptedGenerationId?: string | null;
   failedCount: number;
+  alertTexts?: string[];
 }): string {
   return `(() => {
     ${VIDS_VISIBLE_FILTER_FN}
     const PROMO_RE = ${VIDS_PROMO_VIDEO_RE_JS};
     const baseGenIds = new Set(${JSON.stringify(baseline.genIds)});
     const baseSrcs = new Set(${JSON.stringify(baseline.videoSrcs)});
+    const baseAlerts = new Set(${JSON.stringify(baseline.alertTexts ?? [])});
     const baseFailedCount = ${baseline.failedCount};
 
     const failedCards = Array.from(
@@ -706,13 +650,13 @@ export function buildVidsPollScript(baseline: {
 
     const alerts = Array.from(
       document.querySelectorAll(
-        '[role="alert"], .docs-gm-snackbar, .appsElementsStackingSnackbarContainer, .appsDocsAiGenerativeaiVideoUiSidebarWizQuotaBanner'
+        VIDS_ALERT_SELECTOR
       )
     );
     for (const alert of alerts) {
       if (!isVisibleNode(alert)) continue;
-      const txt = String(alert.textContent || '').trim();
-      if (txt && /(?:limit|quota|上限|配额|配額|policy|违反)/i.test(txt)) {
+      const txt = String(alert.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt && !baseAlerts.has(txt) && ${VIDS_ALERT_ERROR_RE}.test(txt)) {
         return { ready: false, failed: true, errorText: txt, mediaId: null, url: null };
       }
     }
@@ -722,15 +666,21 @@ export function buildVidsPollScript(baseline: {
         '.appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnailWithPromptContainer[data-generation-id], [data-generation-id]'
       )
     );
-    for (const card of successCards) {
+    const expectedId = ${JSON.stringify(baseline.acceptedGenerationId ?? null)};
+    const fresh = successCards.filter(card => isVisibleNode(card) &&
+      generationId(card) && !baseGenIds.has(generationId(card)));
+    if (!expectedId && new Set(fresh.map(card => generationId(card))).size > 1) {
+      return { ready: false, failed: true, errorText: '检测到多个新结果，无法确认归属，请认领原片' };
+    }
+    for (const card of fresh) {
       if (!isVisibleNode(card)) continue;
-      const gid = card.getAttribute('data-generation-id');
+      const gid = generationId(card);
       const vid = card.querySelector('video');
       const src = vid ? (vid.currentSrc || vid.getAttribute('src') || '') : '';
       if (
         src.startsWith('https://') &&
         !PROMO_RE.test(src) &&
-        ((gid && !baseGenIds.has(gid)) || !baseSrcs.has(src))
+        gid && !baseGenIds.has(gid) && !baseSrcs.has(src) && (!expectedId || gid === expectedId)
       ) {
         return { ready: true, failed: false, errorText: null, mediaId: gid || null, url: src };
       }
@@ -757,7 +707,7 @@ export function buildVidsScanCardsScript(maxCards = 24): string {
     for (const card of genCards) {
       if (cards.length >= limit) break;
       if (!isVisibleNode(card)) continue;
-      const gid = String(card.getAttribute('data-generation-id') || '').trim() || null;
+      const gid = generationId(card);
       if (gid) {
         if (seenIds.has(gid)) continue;
         seenIds.add(gid);
@@ -894,13 +844,13 @@ export function buildVidsFocusAndClearPromptScript(): string {
   })()`;
 }
 
-export function buildVidsCheckPromptTextScript(): string {
+export function buildVidsCheckPromptTextScript(expected: string): string {
   return `(() => {
     const editor = document.querySelector(
       'div.promptTextAreaPromptRichTextInputInternal[contenteditable="true"], [jsname="ZeIRi"][role="textbox"]',
     );
-    if (!editor) return { hasText: false, length: 0 };
-    const txt = String(editor.textContent || '').trim();
-    return { hasText: txt.length > 0, length: txt.length };
+    const normalize = value => String(value || '').normalize('NFC').replace(/[\\s\\u200B\\uFEFF]+/gu, ' ').trim();
+    const text = normalize(editor?.innerText ?? editor?.textContent);
+    return { matched: Boolean(text) && text === normalize(${JSON.stringify(expected)}) };
   })()`;
 }

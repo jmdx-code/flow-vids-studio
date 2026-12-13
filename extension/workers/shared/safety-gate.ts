@@ -18,11 +18,8 @@ export const SKIP_BODY_TAGS = new Set([
 export const STRIP_LEGAL_FOOTER_RE =
   /(?:this\s+site\s+is\s+protected\s+by\s+recaptcha|protected\s+by\s+recaptcha|本网站受\s*recaptcha\s*保护|本網站受\s*recaptcha\s*保護)[^\n。.]*/gi;
 
-export const GATE_ERROR_RE =
-  /verify\s+you\s+are\s+human|confirm\s+you(?:'|’)re\s+not\s+a\s+robot|unusual\s+activity|unusual\s+traffic|suspicious\s+activity|automated\s+queries|异常活动|異常活動|不尋常的活動|人机验证|人機驗證|安全验证|安全驗證/i;
-
-export const AUTH_ERROR_RE =
-  /sign\s+in\s+again|session\s+expired|not\s+signed\s+in|authentication\s+required|登录已过期|登入已過期|请重新登录|請重新登入/i;
+import { AUTH_ERROR_RE, GATE_ERROR_RE } from '../../../src/shared/browser-prompts.js';
+export { AUTH_ERROR_RE, GATE_ERROR_RE };
 
 export const DESTRUCTIVE_ACTION_RE =
   /(?:delete|remove|discard|erase|sign\s*out|log\s*out|logout|upgrade|subscribe|purchase|buy\s+credits|billing|payment|leave\s+page|cancel\s+plan|claim(?:\s+offer)?|view\s+all\s+changelogs|查看所有變更記錄|查看所有变更记录|兑换|領取|领取|删除|刪除|移除|丢弃|捨棄|退出登录|退出登入|登出|升级|升級|购买|購買|订阅|訂閱|付款|付费)/i;
@@ -138,6 +135,7 @@ export function detectAuthOrVerificationGate(options?: {
     : stripLegalFooterText(String(document.body?.innerText || '').slice(0, 4000));
 
   let hasGateDialog = false;
+  let hasAuthDialog = false;
   const dialogs = queryAllSafe(
     document,
     '[role="dialog"], [role="alertdialog"], mat-dialog-container, .mat-mdc-dialog-container, dialog[open], .modal-dialog',
@@ -145,6 +143,7 @@ export function detectAuthOrVerificationGate(options?: {
   for (const dlg of dialogs) {
     if (!isVisibleElement(dlg)) continue;
     const dlgTxt = stripLegalFooterText(String(dlg.textContent || '').slice(0, 2000));
+    if (AUTH_ERROR_RE.test(dlgTxt)) hasAuthDialog = true;
     if (GATE_ERROR_RE.test(dlgTxt)) {
       hasGateDialog = true;
       break;
@@ -164,8 +163,8 @@ export function detectAuthOrVerificationGate(options?: {
   }
 
   if (
-    href.includes('accounts.google.com') &&
-    /(?:signin|servicelogin|interactivelogin|chooser|accountchooser)/i.test(href)
+    hasAuthDialog || AUTH_ERROR_RE.test(title) || (href.includes('accounts.google.com') &&
+    /(?:signin|servicelogin|interactivelogin|chooser|accountchooser)/i.test(href))
   ) {
     throw makeCodedError(
       'LOGIN_REQUIRED',

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as waitForRetry } from 'node:timers/promises';
 import type {
   BridgeCdpDetachedEvent,
   BridgeCdpEvent,
@@ -45,6 +46,15 @@ export interface ControlledDownloadOptions {
   correlationId?: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  retryTransient?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (percent: number) => void;
+}
+
+class DownloadInterrupted extends Error {
+  constructor(readonly reason: string) {
+    super(`Download interrupted: ${reason}`);
+  }
 }
 
 type CdpEventHandler = (params: Record<string, unknown>) => void;
@@ -328,6 +338,7 @@ export class CdpSessionRelay {
     y: number,
     options?: {
       detachAfter?: boolean;
+      preserveFocusEmulation?: boolean;
       resolvePoint?: (
         session: CdpSessionRelay,
         fallbackX: number,
@@ -341,7 +352,7 @@ export class CdpSessionRelay {
     const initialY = Math.max(1, Math.round(y));
 
     const runClick = async (session: CdpSessionRelay): Promise<void> => {
-      await session
+      if (!options?.preserveFocusEmulation) await session
         .send('Emulation.setFocusEmulationEnabled', { enabled: true }, 4_000)
         .catch(() => undefined);
       try {
@@ -394,7 +405,7 @@ export class CdpSessionRelay {
         });
         await options?.afterRelease?.(session, cx, cy);
       } finally {
-        await session
+        if (!options?.preserveFocusEmulation) await session
           .send('Emulation.setFocusEmulationEnabled', { enabled: false }, 4_000)
           .catch(() => undefined);
       }
@@ -465,12 +476,34 @@ export class CdpSessionRelay {
   public async startDownloadAndWait(
     options: ControlledDownloadOptions,
   ): Promise<{ downloadId: number; filePath: string }> {
-    const correlationId = options.correlationId ?? randomUUID();
-    const timeoutMs = options.timeoutMs ?? 120_000;
+    const deadline = Date.now() + (options.timeoutMs ?? 120_000);
+    // Only a terminal browser interruption proves the original download has stopped.
+    // A missing acknowledgement, timeout or cancellation must never start another copy.
+    for (let retry = 0; ; retry++) {
+      options.signal?.throwIfAborted();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Download timed out');
+      try {
+        return await this.downloadOnce(options, retry ? randomUUID() : options.correlationId ?? randomUUID(), remaining);
+      } catch (err) {
+        const delay = retry === 0 ? 1500 : 3500;
+        if (!options.retryTransient || !(err instanceof DownloadInterrupted) ||
+            !['SERVER_FAILED', 'NETWORK_FAILED', 'NETWORK_TIMEOUT', 'NETWORK_DISCONNECTED', 'SERVER_CONTENT_LENGTH_MISMATCH'].includes(err.reason) ||
+            retry >= 2 || Date.now() + delay >= deadline || options.signal?.aborted) throw err;
+        options.onProgress?.(0);
+        await waitForRetry(delay, undefined, { signal: options.signal });
+      }
+    }
+  }
+
+  private async downloadOnce(
+    options: ControlledDownloadOptions, correlationId: string, timeoutMs: number,
+  ): Promise<{ downloadId: number; filePath: string }> {
     const pollIntervalMs = options.pollIntervalMs ?? 1_500;
 
     let downloadId = -1;
     let settled = false;
+    let lastPercent = 0;
 
     const completionPromise = new Promise<{ downloadId: number; filePath: string }>(
       (resolve, reject) => {
@@ -502,7 +535,14 @@ export class CdpSessionRelay {
             });
           } else if (ev.state === 'interrupted') {
             cleanup();
-            reject(new Error(`Download interrupted: ${ev.error ?? 'unknown error'}`));
+            reject(new DownloadInterrupted(ev.error ?? 'unknown error'));
+          } else if (ev.state === 'in_progress' && ev.totalBytes && ev.totalBytes > 0 &&
+              Number.isFinite(ev.bytesReceived) && (ev.bytesReceived ?? 0) > 0) {
+            const percent = Math.min(99, Math.floor((ev.bytesReceived! / ev.totalBytes) * 100));
+            if (percent > lastPercent) {
+              lastPercent = percent;
+              options.onProgress?.(percent);
+            }
           }
         };
 

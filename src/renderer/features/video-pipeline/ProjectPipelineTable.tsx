@@ -1,3 +1,4 @@
+import { getSegmentSpeechQaMeta } from '../../lib/speech-qa.js';
 import {
   useCallback,
   useEffect,
@@ -105,7 +106,6 @@ export interface ProjectPipelineTableProps {
   onRetryFailedSegments: (projectId: string) => Promise<void>;
   onClaimProjectClips?: (projectId: string) => Promise<void>;
   onRerunSegment: (projectId: string, segmentId: string) => Promise<void>;
-  onApproveSegment?: (projectId: string, segmentId: string) => Promise<void>;
   onConcatProject: (projectId: string, options?: ConcatProjectRequest) => Promise<void>;
   onPreviewFinalVideo: (projectId: string) => void;
   onAlignProjectSubtitles: (projectId: string, presetId?: string) => Promise<void>;
@@ -131,51 +131,6 @@ export interface ProjectPipelineTableProps {
 const DEFAULT_ROW_HEIGHT_PX = 180;
 const MIN_ROW_HEIGHT_PX = 140;
 const MAX_ROW_HEIGHT_PX = 600;
-
-function getSegmentSpeechQaMeta(seg: VideoSegment): {
-  label: string;
-  badgeClass: string;
-  title?: string;
-} | null {
-  const report = seg.speechQaReport;
-  if (seg.speechQaStatus === 'retrying') {
-    const count = Math.max(1, seg.qaRetryCount ?? 1);
-    return {
-      label: `语音质检重跑 x${count}`,
-      badgeClass: 'border-amber-200 bg-amber-50 text-amber-800',
-      title: report?.summary || '检测到截断或少读，正在自动重跑',
-    };
-  }
-  if (
-    seg.speechQaStatus === 'failed' ||
-    report?.status === 'truncated' ||
-    report?.status === 'missing_speech'
-  ) {
-    return {
-      label: '语音待核查',
-      badgeClass: 'border-red-200 bg-red-50 text-red-700',
-      title: report?.summary || seg.error || '语音不完整或存在截断',
-    };
-  }
-  if (report?.severity === 'warn' || report?.status === 'warn' || seg.speechQaStatus === 'warn') {
-    const isAccentWarn =
-      report?.reasonCodes?.includes('moderate_alignment_confidence') ||
-      report?.reasonCodes?.includes('trailing_speech_unaligned');
-    return {
-      label: isAccentWarn ? '疑似走音待复听' : '轻度预警',
-      badgeClass: 'border-amber-200 bg-amber-50 text-amber-700',
-      title: report?.summary || '语音指标存在预警，建议复听核对',
-    };
-  }
-  if (seg.speechQaStatus === 'passed' || report?.passed) {
-    return {
-      label: '语音完整',
-      badgeClass: 'border-emerald-200 bg-emerald-50 text-emerald-700',
-      title: report?.summary || '语音完整性自动质检通过',
-    };
-  }
-  return null;
-}
 
 function extractDroppedFilePaths(e: DragEvent<HTMLElement>): string[] {
   const bridge = window.studioBridge;
@@ -222,7 +177,6 @@ interface ProjectRowProps {
   onRetryFailed: () => Promise<void>;
   onClaimClips?: () => Promise<void>;
   onRerunSegment: (segmentId: string) => Promise<void>;
-  onApproveSegment?: (segmentId: string) => Promise<void>;
   onConcat: (options?: ConcatProjectRequest) => Promise<void>;
   onPreviewFinalVideo: () => void;
   onAlignSubtitles: (presetId?: string) => Promise<void>;
@@ -281,7 +235,6 @@ function ProjectRow({
   onRetryFailed,
   onClaimClips,
   onRerunSegment,
-  onApproveSegment,
   onConcat,
   onPreviewFinalVideo,
   onAlignSubtitles,
@@ -304,7 +257,6 @@ function ProjectRow({
   const [dragOverAssets, setDragOverAssets] = useState(false);
   const [activeAssetIdx, setActiveAssetIdx] = useState(0);
   const [rerunningSegId, setRerunningSegId] = useState<string | null>(null);
-  const [approvingSegId, setApprovingSegId] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [liveRowHeight, setLiveRowHeight] = useState<number | null>(null);
   const scriptTimerRef = useRef<number | null>(null);
@@ -1094,7 +1046,7 @@ function ProjectRow({
               const isQueued = Boolean(queuedSegmentIds?.has(seg.id));
               const isTransitioning = Boolean(inFlightSegmentIds?.has(seg.id));
               const isRetrying = Boolean(
-                seg.retryCount > 0 ||
+                seg.retryCount > 0 || Boolean(seg.pageRetryCount || seg.audioRetryCount) ||
                   seg.speechQaStatus === 'retrying' ||
                   (seg.failoverNote && seg.failoverNote.trim().length > 0),
               );
@@ -1152,7 +1104,7 @@ function ProjectRow({
                         className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.2 text-[9.5px] font-medium ${sm.badgeClass}`}
                       >
                         <span>{sm.label}</span>
-                        {seg.status === 'polling' &&
+                        {(seg.status === 'polling' || seg.status === 'downloading') &&
                           seg.progress > 0 &&
                           seg.progress < 100 && (
                             <span className="font-mono-tabular">
@@ -1210,7 +1162,7 @@ function ProjectRow({
                       )}
                       {(seg.qaRetryCount ?? 0) > 0 && seg.speechQaStatus !== 'retrying' && (
                         <span className="font-mono-tabular inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1 py-0.2 text-[9.5px] font-medium text-amber-800">
-                          语音质检重跑 x{seg.qaRetryCount}
+                          补跑记录 ×{seg.qaRetryCount}
                         </span>
                       )}
                       {isTrimmed && (
@@ -1278,31 +1230,6 @@ function ProjectRow({
                             : '重跑'}
                       </span>
                     </button>
-                    {seg.status === 'needs_check' &&
-                      Boolean(seg.videoPath) &&
-                      !isActiveOrWaiting &&
-                      onApproveSegment && (
-                        <button
-                          type="button"
-                          data-testid={`approve-segment-btn-${seg.id}`}
-                          disabled={isBusy || approvingSegId === seg.id}
-                          onClick={() => {
-                            setApprovingSegId(seg.id);
-                            void onApproveSegment(seg.id).finally(() =>
-                              setApprovingSegId(null),
-                            );
-                          }}
-                          title="已核查试听无误，采纳此保留片段为就绪"
-                          className="inline-flex h-5 items-center gap-0.5 whitespace-nowrap rounded border border-emerald-300 bg-emerald-50 px-1.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-55"
-                        >
-                          {approvingSegId === seg.id ? (
-                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                          ) : (
-                            <CheckCircle2 className="h-2.5 w-2.5" />
-                          )}
-                          <span>采纳</span>
-                        </button>
-                      )}
                     {seg.videoPath && (
                       <button
                         type="button"
@@ -1647,7 +1574,6 @@ export function ProjectPipelineTable({
   onRetryFailedSegments,
   onClaimProjectClips,
   onRerunSegment,
-  onApproveSegment,
   onConcatProject,
   onPreviewFinalVideo,
   onAlignProjectSubtitles,
@@ -1782,11 +1708,6 @@ export function ProjectPipelineTable({
                 onClaimProjectClips ? () => onClaimProjectClips(project.id) : undefined
               }
               onRerunSegment={(segId) => onRerunSegment(project.id, segId)}
-              onApproveSegment={
-                onApproveSegment
-                  ? (segId) => onApproveSegment(project.id, segId)
-                  : undefined
-              }
               onConcat={(opts) => onConcatProject(project.id, opts)}
               onPreviewFinalVideo={() => onPreviewFinalVideo(project.id)}
               onAlignSubtitles={(presetId) =>

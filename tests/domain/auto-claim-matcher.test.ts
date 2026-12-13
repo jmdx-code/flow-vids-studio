@@ -38,6 +38,16 @@ function makeSegment(overrides: Partial<ClaimableSegmentTarget> = {}): Claimable
 }
 
 describe('auto-claim-matcher', () => {
+  it('binds the exact ASB identity of an interrupted download among generic cards', () => {
+    const tiles = ['other', 'target'].map((token, index) => makeTile({
+      index, videoSrc: 'https://flow.google.com/asb/' + token + '=v', durationSec: 8, promptAria: 'Talking',
+    }));
+    const segments = [makeSegment({ status: 'needs_check', mediaId: 'asb:target' })];
+    expect(matchClaimableFlowTiles({ tiles, segments, excludedTokens: new Set() }).matches)
+      .toMatchObject([{ tile: { index: 1 }, layer: 'exact_media_id' }]);
+    expect(matchClaimableFlowTiles({ tiles, segments, excludedTokens: new Set(['asb:target']) }).matches).toHaveLength(0);
+  });
+
   it('normalizes Flow project URLs consistently across flow.google.com and labs.google', () => {
     expect(normalizeFlowPageKey('https://flow.google.com/project/AbC-123?tab=videos')).toBe(
       'project:AbC-123',

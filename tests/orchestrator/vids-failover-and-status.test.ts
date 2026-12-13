@@ -1271,7 +1271,7 @@ describe('Vids Failover, Cooldown Isolation, Registry Truth & Auto-Claim Integra
 
     // Case A: Background render finished -> auto-claim recovers segment to ready & project to done!
     vidsCalls.length = 0;
-    extClaim.scannedVidsCards = [
+    const finishedCards = [
       {
         generationId: 'vids-bg-done-1',
         mediaId: 'vids-bg-done-1',
@@ -1281,6 +1281,8 @@ describe('Vids Failover, Cooldown Isolation, Registry Truth & Auto-Claim Integra
         failed: false,
       },
     ];
+    // The first timeout scan sees the submitted job still rendering.
+    extClaim.scannedVidsCards = [{ ...finishedCards[0]!, videoSrc: null, inProgress: true }];
     vidsBehavior = async (input) => ({
       ok: false,
       email: 'claim.vids@example.com',
@@ -1314,7 +1316,11 @@ describe('Vids Failover, Cooldown Isolation, Registry Truth & Auto-Claim Integra
       method: 'POST',
       body: JSON.stringify({ projectIds: [claimProj.id] }),
     });
-    await waitForCondition(() => projectService.getProject(claimProj.id)?.status === 'done', 10_000);
+    await waitForCondition(() => projectService.getProject(claimProj.id)?.segments[0]?.failoverNote?.includes('等待成片复检') === true);
+    expect(orchestrator.getPipelineStatus().running).toBe(true);
+    expect(orchestrator.getPipelineStatus().queuedSegmentIds).toEqual([]);
+    extClaim.scannedVidsCards = finishedCards;
+    await waitForCondition(() => projectService.getProject(claimProj.id)?.status === 'done', 15_000);
     expect(vidsCalls).toHaveLength(1);
     expect(projectService.getProject(claimProj.id)!.segments[0]!.status).toBe('ready');
     expect(projectService.getProject(claimProj.id)!.segments[0]!.mediaId).toBe('vids-bg-done-1');

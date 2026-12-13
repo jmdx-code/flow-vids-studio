@@ -549,6 +549,8 @@ export function SettingsModal({
         closeTempTabsOnFinish: draft.closeTempTabsOnFinish,
         allowVidsOverflowToFlow: draft.allowVidsOverflowToFlow,
         maxConcurrentPerBrowser: draft.maxConcurrentPerBrowser,
+        flowManualSubmit: draft.flowManualSubmit,
+        flowRestSeconds: draft.flowRestSeconds,
         cooldownMinutesOnLimit: draft.cooldownMinutesOnLimit,
         concatStrategy: draft.concatStrategy,
         silenceTrim: draft.silenceTrim,
@@ -1759,15 +1761,10 @@ export function SettingsModal({
                         min={1}
                         max={4}
                         value={draft.maxConcurrentPerBrowser}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            maxConcurrentPerBrowser: Math.max(
-                              1,
-                              Math.min(4, Number(e.target.value) || 1),
-                            ),
-                          }))
-                        }
+                        onChange={e => {
+                          const count = Math.min(4, Math.max(1, Math.floor(Number(e.target.value) || 1)));
+                          setDraft(prev => ({ ...prev, maxConcurrentPerBrowser: count }));
+                        }}
                         className="font-mono-tabular h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
                     </label>
@@ -1792,6 +1789,30 @@ export function SettingsModal({
                         }
                         className="font-mono-tabular h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-[11px] font-medium text-slate-600">同一浏览器 Flow 任务结束后等待（秒）</span>
+                      <input type="number" min={0} max={300} value={draft.flowRestSeconds ?? 0}
+                        onChange={e => {
+                          const seconds = Math.min(300, Math.max(0, Math.floor(Number(e.target.value) || 0)));
+                          setDraft(prev => ({ ...prev, flowRestSeconds: seconds }));
+                        }}
+                        className="font-mono-tabular h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none" />
+                      <span className="text-[11px] text-slate-500">0 到 300 秒。设为 0 不额外等待。</span>
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-700">
+                      <span className="flex items-center gap-2 font-medium">
+                        <input type="checkbox" checked={draft.flowManualSubmit ?? false}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setDraft(prev => ({ ...prev, flowManualSubmit: checked }));
+                          }} />
+                        Flow 手动提交
+                      </span>
+                      <span className="block text-[11px] leading-5 text-slate-500">
+                        逐段准备素材。请核对模型和积分，90 秒内在 Flow 点击一次生成。未确认时暂停该段，不会自动补点。
+                      </span>
                     </label>
                   </div>
                 </section>
@@ -1984,10 +2005,10 @@ export function SettingsModal({
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <h3 className="text-xs font-semibold text-slate-900">
-                        语音完整性自动质检 (R2) 与生成防前导静音提示词 (R3)
+                        文案与音频核对
                       </h3>
                       <p className="text-[11px] text-slate-500">
-                        自动识别“少读半句 / 句尾贴边截断”并在限额内自动重跑；生成阶段自动注入立即开口指令以减少首部静音浪费
+                        黄色提示对齐或语速异常，红色提示疑似漏读。两种提示都不影响合并，可试听后自行重跑。
                       </p>
                     </div>
                   </div>
@@ -2044,34 +2065,23 @@ export function SettingsModal({
                     <div className="flex items-center justify-between gap-4 px-3.5 py-2.5">
                       <div>
                         <div className="text-xs font-medium text-slate-800">
-                          自动质检最大重跑次数 (0..3)
+                          疑似漏读时补跑一次
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          质检不通过时自动清理旧片并在积分充足前提下重新生成（超过上限转入「待复核」）
+                          未检测到有效人声、语音明显不足或疑似截尾时，最多补跑一次。补跑可能消耗积分，失败时保留原片。
                         </div>
                       </div>
                       <input
-                        type="number"
+                        type="checkbox"
+                        aria-label="疑似漏读时补跑一次"
                         data-testid="setting-speech-qa-max-retries"
-                        min={0}
-                        max={3}
-                        step={1}
                         disabled={!draft.speechQa.enabled}
-                        value={draft.speechQa.maxQaRetries}
+                        checked={draft.speechQa.maxQaRetries > 0}
                         onChange={(e) => {
-                          const raw = Number(e.target.value);
-                          const clamped = Number.isFinite(raw)
-                            ? Math.max(0, Math.min(3, Math.round(raw)))
-                            : 1;
-                          setDraft((prev) => ({
-                            ...prev,
-                            speechQa: {
-                              ...prev.speechQa,
-                              maxQaRetries: clamped,
-                            },
-                          }));
+                          const maxQaRetries = e.target.checked ? 1 : 0;
+                          setDraft(prev => ({ ...prev, speechQa: { ...prev.speechQa, maxQaRetries } }));
                         }}
-                        className="font-mono-tabular h-7 w-16 rounded border border-slate-300 px-2 text-right text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+                        className="h-4 w-4 accent-blue-600"
                       />
                     </div>
 
@@ -2081,7 +2091,7 @@ export function SettingsModal({
                           缅甸语启用 MMS 强对齐复核
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          利用离线 Meta MMS-FA 模型复核缅甸语对齐置信度，防止误杀正常快语速朗读并精准捕捉吞字
+                          离线核对缅甸语文案和人声，辅助区分语速快和疑似漏读。
                         </div>
                       </div>
                       <input
@@ -2108,7 +2118,7 @@ export function SettingsModal({
                           MMS 最低对齐置信度阈值
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          严重偏低（&lt; 阈值−0.10）或低于阈值且伴随尾句未对齐/覆盖不足时自动重跑；轻度偏低且尾句完整时标记「疑似走音待复听」并保留成片（推荐 0.55，范围 0.30–0.85）
+                          低于阈值时标黄并保留视频。仅对齐分低不会触发补跑（推荐 0.55）。
                         </div>
                       </div>
                       <input

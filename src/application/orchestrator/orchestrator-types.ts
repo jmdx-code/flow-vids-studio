@@ -66,6 +66,7 @@ export interface InFlightTaskHandle {
   segmentId: string;
   clientId: string;
   email: string;
+  effectivePlatform?: PlatformId;
   abortController: AbortController;
   promise: Promise<void>;
 }

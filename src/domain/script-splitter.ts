@@ -660,6 +660,8 @@ export function recalculateProjectPlan(
       failoverNote: preserveCompleted ? matchedPrev.failoverNote : null,
       error: preserveCompleted ? matchedPrev.error : null,
       retryCount: preserveCompleted ? matchedPrev.retryCount : 0,
+      pageRetryCount: preserveCompleted ? (matchedPrev.pageRetryCount ?? 0) : 0,
+      audioRetryCount: preserveCompleted ? (matchedPrev.audioRetryCount ?? 0) : 0,
       updatedAt: preserveCompleted ? matchedPrev.updatedAt : now,
     });
   }

@@ -81,6 +81,38 @@ import {
   TRANSIENT_SEGMENT_STATUSES,
 } from './project-service-helpers.js';
 
+function recoverSpeechClip(seg: VideoSegment): VideoSegment | null {
+  const report = seg.speechQaReport;
+  const fallback = seg.qaFallback;
+  const legacy = seg.status === 'needs_check' && seg.error?.startsWith('语音质检未通过');
+  const file = fallback?.videoPath ?? (legacy ? seg.videoPath : null);
+  if (!report || !file) return null;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || !stat.size) return null;
+  } catch {
+    return null;
+  }
+  const missing = report.reasonCodes.some(code =>
+    ['no_speech_detected', 'speech_cutoff_at_eof', 'low_speech_coverage', 'duration_shortfall_cutoff'].includes(code));
+  return {
+    ...seg, ...fallback, status: 'ready', progress: 100, error: null, qaFallback: null, awaitingClaim: false,
+    speechQaStatus: missing ? 'failed' : 'warn',
+    speechQaReport: missing ? report : { ...report, status: 'warn', severity: 'warn', passed: true },
+    failoverNote: fallback ? '补跑未完成，已保留原片，建议复听' : null,
+    updatedAt: Date.now(),
+  };
+}
+
+// Automatic plan migrations must not discard failed siblings, retained files
+// or retry history, even if none of the clips has passed quality checks yet.
+function hasUnstartedPlan(project: VideoProject): boolean {
+  return project.segments.every((s) =>
+    s.status === 'pending' && !s.videoPath && !s.mediaId && !s.retryCount &&
+    !s.pageRetryCount && !s.audioRetryCount && !s.qaRetryCount && s.speechQaStatus !== 'retrying',
+  );
+}
+
 export class ServiceHttpError extends Error {
   public readonly statusCode: number;
   public readonly code: string;
@@ -242,6 +274,43 @@ export class ProjectService {
     for (const proj of loadedProjects) {
       let mutated = false;
       const recoveredSegments = proj.segments.map((seg) => {
+        // Older manually accepted clips can retain a contradictory alignment-only failure report.
+        const old = seg.speechQaReport;
+        if (seg.status === 'ready' && seg.videoPath && seg.speechQaStatus === 'passed' &&
+            old?.severity === 'fail' && old.reasonCodes.length > 0 &&
+            old.reasonCodes.every(code => code === 'low_alignment_confidence' || code === 'trailing_speech_unaligned')) {
+          mutated = true;
+          return { ...seg, speechQaStatus: 'warn' as const,
+            speechQaReport: { ...old, passed: true, status: 'warn' as const, severity: 'warn' as const } };
+        }
+        const recovered = recoverSpeechClip(seg);
+        if (recovered) {
+          mutated = true;
+          return recovered;
+        }
+        if (seg.status === 'pending' && seg.speechQaStatus === 'retrying') {
+          mutated = true;
+          return {
+            ...seg,
+            status: 'needs_check' as const,
+            speechQaStatus: 'failed' as const,
+            failoverNote: null,
+            error: '上次自动质检重跑已中断，请核查后手动恢复',
+            updatedAt: now,
+          };
+        }
+        // A browser job may outlive Studio. Keep its identity for automatic claim on reconnect.
+        if (!seg.videoPath && (seg.status === 'polling' || seg.status === 'downloading' ||
+            seg.status === 'qc_checking' || seg.status === 'submitting' || seg.status === 'ready' ||
+            (TRANSIENT_SEGMENT_STATUSES.has(seg.status) && seg.mediaId))) {
+          mutated = true;
+          return {
+            ...seg, status: 'needs_check' as const, awaitingClaim: true, progress: 0,
+            error: '上次生成中断，正在等待认领原片，避免重复提交',
+            failoverNote: '恢复连接或再次运行时会先查找原片。确认没有成片后可手动重跑。',
+            updatedAt: now,
+          };
+        }
         if (TRANSIENT_SEGMENT_STATUSES.has(seg.status)) {
           mutated = true;
           return {
@@ -265,14 +334,11 @@ export class ProjectService {
         proj.status === 'aligning_subtitles'
       ) {
         mutated = true;
-        const hasFailedOrCheck = recoveredSegments.some(
-          (s) => s.status === 'failed' || s.status === 'needs_check',
-        );
-        recoveredStatus = hasFailedOrCheck
-          ? 'partial_failed'
-          : recoveredSegments.length > 0
-            ? 'ready'
-            : 'draft';
+        recoveredStatus = reconcileProjectStatus({ ...proj, segments: recoveredSegments }, {
+          isProjectActivelyScheduled: false,
+          hasInFlightInProject: false,
+          isPostProcessing: false,
+        });
       } else if (
         proj.status === 'partial_failed' &&
         recoveredSegments.every((s) => s.status === 'pending' || s.status === 'ready')
@@ -302,7 +368,6 @@ export class ProjectService {
           }
         : proj;
 
-      const hasReadySegments = finalProj.segments.some((s) => s.status === 'ready');
       if (
         finalProj.platform === 'flow' &&
         finalProj.status !== 'running' &&
@@ -310,20 +375,18 @@ export class ProjectService {
         finalProj.status !== 'aligning_subtitles' &&
         finalProj.status !== 'done' &&
         !finalProj.finalVideoPath &&
-        !hasReadySegments
+        hasUnstartedPlan(proj)
       ) {
         const myPack = getLanguagePack('my');
         const needsModelSync =
           finalProj.modelId === 'vids_default' || isRetiredFlowModelId(finalProj.modelId);
         const isLegacyBurmeseRate =
           finalProj.languageId === 'my' &&
-          !hasReadySegments &&
           (Math.abs(finalProj.syllablesPerSec - 3.8) < 0.01 ||
             Math.abs(finalProj.syllablesPerSec - 3.25) < 0.01 ||
             Math.abs(finalProj.syllablesPerSec - 4.5) < 0.01);
         const isLegacyBurmeseMax =
           finalProj.languageId === 'my' &&
-          !hasReadySegments &&
           (finalProj.maxSyllablesPerSegment === 26 ||
             finalProj.maxSyllablesPerSegment === 28);
         const missingSpeechEstimate = finalProj.segments.some(
@@ -476,7 +539,7 @@ export class ProjectService {
           proj.status === 'aligning_subtitles' ||
           proj.status === 'done' ||
           Boolean(proj.finalVideoPath) ||
-          proj.segments.some((s) => s.status === 'ready')
+          !hasUnstartedPlan(proj)
         ) {
           return;
         }
@@ -767,9 +830,20 @@ export class ProjectService {
     return found ? cloneProject(found) : null;
   }
 
-  public async saveProject(project: VideoProject, emitEvent = true): Promise<VideoProject> {
+  public async saveProject(
+    project: VideoProject,
+    emitEvent = true,
+    mode: 'replace' | 'statusOnly' = 'replace',
+  ): Promise<VideoProject> {
     return this.withProjectLock(project.id, async () => {
-      const stored = cloneProject(project);
+      // A download may have committed while the scheduler waited for this lock.
+      const latest = this.projects.get(project.id);
+      if (mode === 'statusOnly' && !latest) {
+        throw new ServiceHttpError(404, 'PROJECT_NOT_FOUND', '项目已不存在');
+      }
+      const stored = mode === 'statusOnly' && latest
+        ? { ...latest, status: project.status, error: project.error, updatedAt: Date.now() }
+        : cloneProject(project);
       await this.persistence.upsertProject(stored);
       this.projects.set(stored.id, stored);
       if (emitEvent) {
@@ -794,7 +868,11 @@ export class ProjectService {
       const existingSeg = current.segments[idx];
       if (!existingSeg) return null;
 
-      const nextSeg = updater(structuredClone(existingSeg));
+      let nextSeg = updater(structuredClone(existingSeg));
+      if (existingSeg.qaFallback && (nextSeg.status === 'failed' || nextSeg.status === 'needs_check' ||
+          (nextSeg.status === 'pending' && existingSeg.status !== 'pending'))) {
+        nextSeg = recoverSpeechClip(existingSeg) ?? nextSeg;
+      }
       const nextSegments = [...current.segments];
       nextSegments[idx] = nextSeg;
 
@@ -1291,6 +1369,9 @@ export class ProjectService {
     if (!currentSeg) {
       throw new ServiceHttpError(404, 'SEGMENT_NOT_FOUND', `Segment not found: ${segmentId}`);
     }
+    if (TRANSIENT_SEGMENT_STATUSES.has(currentSeg.status)) {
+      throw new ServiceHttpError(409, 'SEGMENT_BUSY', '片段正在生成或质检，请等完成或停止后再编辑');
+    }
 
     const validAssetIds = new Set(existing.assets.map((a) => a.id));
     if (
@@ -1433,6 +1514,9 @@ export class ProjectService {
     const updatedSeg: VideoSegment = {
       ...currentSeg,
       segmentText: nextText,
+      ...(nextText !== currentSeg.segmentText && currentSeg.videoPath && currentSeg.status === 'ready'
+        ? { speechQaStatus: 'warn' as const, speechQaReport: null, failoverNote: '文案已修改，请复听原片' }
+        : {}),
       syllableCount: nextSyllables,
       estimatedSpeechSec: nextSpeechSec,
       targetDurationSec: nextDuration,
@@ -1598,7 +1682,7 @@ export class ProjectService {
     });
   }
 
-  public async retryFailedSegments(projectId: string): Promise<VideoProject> {
+  public async retryFailedSegments(projectId: string, options: { preserveSubmitted?: boolean } = {}): Promise<VideoProject> {
     return this.withProjectLock(projectId, async () => {
       const existing = this.projects.get(projectId);
       if (!existing) {
@@ -1607,6 +1691,7 @@ export class ProjectService {
 
       const now = Date.now();
       const nextSegments = existing.segments.map((seg) => {
+        if (options.preserveSubmitted && seg.awaitingClaim) return seg;
         if (seg.status === 'failed' || seg.status === 'needs_check') {
           return {
             ...seg,
@@ -1620,7 +1705,9 @@ export class ProjectService {
             sourceUrlKey: null,
             videoPath: null,
             actualDurationMs: null,
-            retryCount: 0,
+            retryCount: 0, pageRetryCount: 0, audioRetryCount: 0,
+            awaitingClaim: false,
+            qaFallback: null,
             qaRetryCount: 0,
             speechQaStatus: 'pending' as const,
             speechQaReport: null,
@@ -1806,12 +1893,14 @@ export class ProjectService {
           effectiveTrimStartMs: null,
           effectiveTrimEndMs: null,
           actualCreditsDelta: null,
+          awaitingClaim: false,
+          qaFallback: null,
           qaRetryCount: 0,
           speechQaStatus: 'pending',
           speechQaReport: null,
           failoverNote: null,
           error: null,
-          retryCount: 0,
+          retryCount: 0, pageRetryCount: 0, audioRetryCount: 0,
           updatedAt: now,
         };
         return updatedSeg;
@@ -1827,96 +1916,6 @@ export class ProjectService {
         error: null,
         segments: nextSegments,
         updatedAt: now,
-      };
-
-      await this.persistence.upsertProject(updatedProject);
-      this.projects.set(projectId, updatedProject);
-      this.eventHub.broadcast(SSE_EVENTS.segmentUpdated, {
-        projectId,
-        segment: structuredClone(updatedSeg),
-      });
-      this.eventHub.broadcast(SSE_EVENTS.projectUpdated, cloneProject(updatedProject));
-
-      return {
-        project: cloneProject(updatedProject),
-        segment: structuredClone(updatedSeg),
-      };
-    });
-  }
-
-  public async approveSegment(
-    projectId: string,
-    segmentId: string,
-    opts?: {
-      isProjectActivelyScheduled?: boolean;
-      hasInFlightInProject?: boolean;
-    },
-  ): Promise<{ project: VideoProject; segment: VideoSegment }> {
-    return this.withProjectLock(projectId, async () => {
-      const existing = this.projects.get(projectId);
-      if (!existing) {
-        throw new ServiceHttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
-      }
-      const existingSeg = existing.segments.find((s) => s.id === segmentId);
-      if (!existingSeg) {
-        throw new ServiceHttpError(404, 'SEGMENT_NOT_FOUND', `Segment not found: ${segmentId}`);
-      }
-      if (TRANSIENT_SEGMENT_STATUSES.has(existingSeg.status)) {
-        throw new ServiceHttpError(
-          409,
-          'SEGMENT_ALREADY_RUNNING',
-          `片段 #${existingSeg.segmentIndex + 1} 正在运行中，请等待完成后再采纳`,
-        );
-      }
-      if (!existingSeg.videoPath || !fs.existsSync(existingSeg.videoPath)) {
-        throw new ServiceHttpError(
-          400,
-          'CLIP_FILE_MISSING',
-          `片段 #${existingSeg.segmentIndex + 1} 本地视频文件不存在，无法采纳，请先重跑或认领成片`,
-        );
-      }
-
-      const now = Date.now();
-      let updatedSeg: VideoSegment | null = null;
-      const nextSegments = existing.segments.map((seg) => {
-        if (seg.id !== segmentId) return seg;
-        updatedSeg = {
-          ...seg,
-          status: 'ready',
-          progress: 100,
-          speechQaStatus:
-            seg.speechQaStatus === 'failed'
-              ? 'passed'
-              : (seg.speechQaStatus ?? 'passed'),
-          failoverNote: null,
-          error: null,
-          updatedAt: now,
-        };
-        return updatedSeg;
-      });
-
-      if (!updatedSeg) {
-        throw new ServiceHttpError(404, 'SEGMENT_NOT_FOUND', `Segment not found: ${segmentId}`);
-      }
-
-      const draftProject: VideoProject = {
-        ...existing,
-        segments: nextSegments,
-        updatedAt: now,
-      };
-      const hasRemainingIssues = nextSegments.some(
-        (s) => s.status === 'failed' || s.status === 'needs_check',
-      );
-      const nextProjStatus = reconcileProjectStatus(draftProject, {
-        isProjectActivelyScheduled: Boolean(opts?.isProjectActivelyScheduled),
-        hasInFlightInProject: Boolean(opts?.hasInFlightInProject),
-        isPostProcessing: false,
-      });
-
-      const updatedProject: VideoProject = {
-        ...draftProject,
-        status: nextProjStatus,
-        error: hasRemainingIssues ? draftProject.error : null,
       };
 
       await this.persistence.upsertProject(updatedProject);

@@ -806,24 +806,6 @@ export function usePipelineStore() {
     [pushToast],
   );
 
-  const approveSegment = useCallback(
-    async (projectId: string, segmentId: string): Promise<void> => {
-      const client = apiRef.current;
-      if (!client) {
-        pushToast('warn', '桌面本地服务未连接，无法采纳分句视频');
-        return;
-      }
-      try {
-        const updatedProject = await client.approveSegment(projectId, segmentId);
-        setProjects((prev) => upsertProject(prev, updatedProject));
-        pushToast('info', '已采纳该分句视频并标记为就绪');
-      } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : '采纳分句视频失败');
-      }
-    },
-    [pushToast],
-  );
-
   const applyClusterFlowModel = useCallback(
     async (req: ApplyClusterFlowModelRequest): Promise<void> => {
       const client = apiRef.current;
@@ -892,7 +874,7 @@ export function usePipelineStore() {
           pushToast(
             'info',
             needsCheckCount > 0
-              ? `已从 ${res.scannedBrowsers} 个在线浏览器认领 ${res.claimedCount} 段成片（其中 ${needsCheckCount} 段需复听，可直接试看后点「采纳本段」或重跑）`
+              ? `已从 ${res.scannedBrowsers} 个在线浏览器认领 ${res.claimedCount} 段成片（其中 ${needsCheckCount} 段文件异常或疑似重复，请检查后重跑）`
               : `已从 ${res.scannedBrowsers} 个在线浏览器认领 ${res.claimedCount} 段成片`,
           );
         } else if (res.inProgressCount > 0) {
@@ -1972,7 +1954,6 @@ export function usePipelineStore() {
     patchSegment,
     applySegmentPrompt,
     rerunSegment,
-    approveSegment,
     retryFailedSegments,
     claimProjectClips,
     concatProject,

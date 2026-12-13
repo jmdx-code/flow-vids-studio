@@ -1,6 +1,8 @@
+import { quotaReview, VIDS_DAILY_LIMIT_RE } from '../../shared/browser-prompts.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as waitForRender } from 'node:timers/promises';
 import {
   extractClaimTokensFromTile,
   matchClaimableFlowTiles,
@@ -38,6 +40,7 @@ import type { ComponentManager } from '../../infrastructure/media/component-mana
 import { refineEdgeTrimWithVad } from '../../infrastructure/media/silence-trim.js';
 import {
   evaluateSpeechCompletenessFromMetrics,
+  speechReviewText,
   extractEdgeSilenceMetrics,
   type ExtractedEdgeSilenceMetrics,
 } from '../../infrastructure/media/speech-completeness-qa.js';
@@ -129,6 +132,9 @@ export interface SegmentExecutionCoordinatorDeps {
   notifyBatchWaiters: () => void;
 }
 
+const WAITING_FOR_TAKEOVER = '等待其他可用浏览器接管';
+const TAKEOVER_AUDIT_RE = /由其他浏览器接管|切换其他(?:可用)?浏览器/;
+
 export class SegmentExecutionCoordinator {
   private readonly projectService: ProjectService;
   private readonly subtitleStudioService: SubtitleStudioService;
@@ -155,10 +161,6 @@ export class SegmentExecutionCoordinator {
     { genIds: string[]; videoSrcs: string[] }
   >();
   private readonly tabReloadSelfHealCounts = new Map<string, number>();
-  private readonly retainedNeedsCheckClaims = new Map<
-    string,
-    { email: string; pageKey: string; tokens: string[] }
-  >();
   private readonly autoClaimingClients = new Set<string>();
   private readonly pendingAutoClaimTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly clipSha256Cache = new Map<
@@ -189,24 +191,20 @@ export class SegmentExecutionCoordinator {
     this.submittedOrphanBySegment.delete(segmentId);
     this.vidsBaselineBySegment.delete(segmentId);
     this.tabReloadSelfHealCounts.delete(segmentId);
-    this.retainedNeedsCheckClaims.delete(segmentId);
   }
 
   public async rejectRetainedNeedsCheckClip(
     project: VideoProject,
     segment: VideoSegment,
   ): Promise<void> {
-    const retained = this.retainedNeedsCheckClaims.get(segment.id);
-    this.retainedNeedsCheckClaims.delete(segment.id);
-
     if (segment.status === 'needs_check' && segment.videoPath) {
       await archiveClip(segment.videoPath, 'manual');
     }
 
-    const email = normalizeEmail(retained?.email ?? segment.assignedEmail ?? '');
+    const email = normalizeEmail(segment.assignedEmail ?? '');
     if (!email) return;
 
-    const tokenSet = new Set<string>(retained?.tokens ?? []);
+    const tokenSet = new Set<string>();
     if (segment.mediaId) {
       const normMid = normalizeRealMediaId(segment.mediaId);
       if (normMid) tokenSet.add(normMid);
@@ -218,19 +216,13 @@ export class SegmentExecutionCoordinator {
     const tokens = Array.from(tokenSet).filter((t) => Boolean(t && t.trim()));
     if (tokens.length === 0) return;
 
-    let pageKey = retained?.pageKey ?? '';
-    if (!pageKey) {
-      const worker =
-        (segment.assignedClientId ? this.deps.getWorker(segment.assignedClientId) : undefined) ??
-        this.deps.getAllWorkers().find((w) => normalizeEmail(w.email) === email);
-      const rawUrl =
-        project.platform === 'vids'
-          ? (worker?.services.vids.url || worker?.pageUrl || '')
-          : (worker?.services.flow.url || worker?.pageUrl || '');
-      if (rawUrl) {
-        pageKey = normalizeFlowPageKey(rawUrl);
-      }
-    }
+    const worker =
+      (segment.assignedClientId ? this.deps.getWorker(segment.assignedClientId) : undefined) ??
+      this.deps.getAllWorkers().find((w) => normalizeEmail(w.email) === email);
+    const rawUrl = project.platform === 'vids'
+      ? (worker?.services.vids.url || worker?.pageUrl || '')
+      : (worker?.services.flow.url || worker?.pageUrl || '');
+    const pageKey = rawUrl ? normalizeFlowPageKey(rawUrl) : '';
 
     const nowTs = Date.now();
     await this.persistence
@@ -246,32 +238,6 @@ export class SegmentExecutionCoordinator {
         })),
       )
       .catch(() => undefined);
-  }
-
-  public async registerApprovedSegmentClip(
-    projectId: string,
-    segment: VideoSegment,
-  ): Promise<void> {
-    this.retainedNeedsCheckClaims.delete(segment.id);
-    if (!segment.videoPath) return;
-    let sha256 = '';
-    try {
-      sha256 = await this.getOrComputeClipSha256(segment.videoPath);
-    } catch {
-      return;
-    }
-    let projectMap = this.projectClipFingerprints.get(projectId);
-    if (!projectMap) {
-      projectMap = new Map<string, ClaimedClipFingerprint>();
-      this.projectClipFingerprints.set(projectId, projectMap);
-    }
-    const curRealMediaId = normalizeRealMediaId(segment.mediaId);
-    projectMap.set(segment.id, {
-      segmentIndex: segment.segmentIndex,
-      mediaId: curRealMediaId,
-      urlKey: segment.sourceUrlKey ?? null,
-      sha256,
-    });
   }
 
   private reservePageReload(segmentId: string): number {
@@ -355,6 +321,11 @@ export class SegmentExecutionCoordinator {
     const settingsDir = this.projectService.getSettings().defaultOutputDir.trim();
     const baseRoot = settingsDir.length > 0 ? path.resolve(settingsDir) : this.defaultOutputRootDir;
     const folderName = sanitizeDirSegment(project.name, project.id);
+    const collision = this.projectService.listProjects().some((other) =>
+      other.id !== project.id && !other.outputDir?.trim() &&
+      sanitizeDirSegment(other.name, other.id).toLowerCase() === folderName.toLowerCase(),
+    );
+    if (collision) return path.join(baseRoot, folderName + '-' + sanitizeDirSegment(project.id, 'project'));
     return path.join(baseRoot, folderName);
   }
 
@@ -415,6 +386,7 @@ export class SegmentExecutionCoordinator {
       segmentId: segment.id,
       clientId: worker.clientId,
       email: worker.email,
+      effectivePlatform,
       abortController,
       promise,
     });
@@ -453,6 +425,7 @@ export class SegmentExecutionCoordinator {
     } = params;
 
     let currentEmail = normalizeEmail(params.workerEmail);
+    let submissionObserved = false;
     const settings = this.projectService.getSettings();
     const cooldownMs = Math.max(1, settings.cooldownMinutesOnLimit) * 60_000;
     const balanceBeforeClaim = this.ledger.getBalance(currentEmail);
@@ -468,7 +441,7 @@ export class SegmentExecutionCoordinator {
         (seg) => {
           const isCrossBrowserFromOtherEmail =
             typeof seg.failoverNote === 'string' &&
-            /(由其他浏览器接管|切换其他(?:可用)?浏览器)/.test(seg.failoverNote) &&
+            (seg.failoverNote.endsWith(WAITING_FOR_TAKEOVER) || TAKEOVER_AUDIT_RE.test(seg.failoverNote)) &&
             (!currentEmail || !seg.failoverNote.toLowerCase().includes(currentEmail.toLowerCase()));
           const clearStaleSelfNote =
             typeof seg.failoverNote === 'string' &&
@@ -483,7 +456,9 @@ export class SegmentExecutionCoordinator {
             assignedEmail: currentEmail,
             assignedPlatform: effectivePlatform,
             assignedBrowserLabel: initialBrowserLabel,
-            ...(clearStaleSelfNote ? { failoverNote: null } : {}),
+            ...(clearStaleSelfNote ? { failoverNote: null } : isCrossBrowserFromOtherEmail
+              ? { failoverNote: seg.failoverNote!.replace(WAITING_FOR_TAKEOVER, '已由其他浏览器接管') }
+              : {}),
             error: null,
             updatedAt: Date.now(),
           };
@@ -611,6 +586,29 @@ export class SegmentExecutionCoordinator {
         },
       });
       const driverInput: OrchestratorDriverInput = {
+        flowManualSubmit: effectivePlatform === 'flow' && settings.flowManualSubmit,
+        onManualSubmitReady: async (targetTabId) => {
+          abortController.signal.throwIfAborted();
+          const note = `第 ${segment.segmentIndex + 1} 段已准备，请核对模型和积分，在 Flow 点击一次生成（等待 90 秒）`;
+          this.eventHub.emitNotice('info', note);
+          await this.tabWorkerCluster.focusTab(clientId, targetTabId).catch(() => {
+            this.eventHub.emitNotice('warn', '无法切换窗口，请打开对应的 Flow 标签页手动提交');
+          });
+        },
+        beforeSubmit: async () => {
+          const updated = await this.projectService.updateSegmentState(projectId, segmentId, current => {
+            abortController.signal.throwIfAborted();
+            if (!attemptActive || this.deps.isPipelineStopping() || current.assignedClientId !== clientId ||
+                current.segmentText !== segment.segmentText || current.renderedPrompt !== segment.renderedPrompt ||
+                current.targetDurationSec !== segment.targetDurationSec || current.startAssetId !== segment.startAssetId ||
+                current.endAssetId !== segment.endAssetId ||
+                !['claimed', 'uploading', 'submitting'].includes(current.status)) {
+              throw new Error('片段内容或归属已改变，取消本次提交');
+            }
+            return { ...current, status: 'submitting', progress: 0, updatedAt: Date.now() };
+          });
+          if (!updated) throw new Error('片段已移除，取消提交');
+        },
         clientId,
         tabId,
         projectId,
@@ -713,6 +711,8 @@ export class SegmentExecutionCoordinator {
           void this.persistence.upsertMediaClaims?.(records).catch(() => undefined);
         },
         onSubmitted: (info) => {
+          if (!attemptActive) return;
+          submissionObserved = true;
           if (info.pageUrl && info.pageUrl.trim().length > 0) {
             observedSegmentPageUrl = info.pageUrl.trim();
           }
@@ -725,18 +725,20 @@ export class SegmentExecutionCoordinator {
             pageKey: submittedPageKey,
             submittedAt: Date.now(),
           });
-          if (cleanMediaId || submittedEmail) {
-            void this.projectService
+          void this.projectService
               .updateSegmentState(projectId, segmentId, (seg) => ({
                 ...seg,
+                status: seg.status === 'claimed' || seg.status === 'uploading' || seg.status === 'submitting'
+                  ? 'polling' : seg.status,
                 ...(cleanMediaId ? { mediaId: cleanMediaId } : {}),
                 ...(submittedEmail ? { assignedEmail: submittedEmail } : {}),
                 updatedAt: Date.now(),
               }))
               .catch(() => undefined);
-          }
         },
         onSubmissionTelemetry: (info) => {
+          if (!attemptActive) return;
+          submissionObserved = true;
           if (info.pageUrl && info.pageUrl.trim().length > 0) {
             observedSegmentPageUrl = info.pageUrl.trim();
           }
@@ -761,13 +763,16 @@ export class SegmentExecutionCoordinator {
         signal: abortController.signal,
         onProgress: (ev) => {
           if (!attemptActive) return;
-          const nextStatus = mapDriverStageToSegmentStatus(ev.stage);
+          const stage = mapDriverStageToSegmentStatus(ev.stage);
+          if (stage === 'polling' || stage === 'downloading' || stage === 'qc_checking' || stage === 'ready') {
+            submissionObserved = true;
+          }
+          // The driver has only downloaded a temp file. Readiness belongs to local clip verification.
+          const nextStatus = stage === 'ready' ? 'qc_checking' : stage;
           const pct =
-            nextStatus === 'polling' && Number.isFinite(ev.progress) && ev.progress > 0
+            (nextStatus === 'polling' || nextStatus === 'downloading') && Number.isFinite(ev.progress) && ev.progress > 0
               ? Math.min(99, Math.round(ev.progress))
-              : nextStatus === 'ready'
-                ? 100
-                : 0;
+              : 0;
           const w = this.deps.getWorker(clientId);
           if (w && w.activeSegmentId === segmentId) {
             w.activeStage = nextStatus;
@@ -793,13 +798,40 @@ export class SegmentExecutionCoordinator {
               progress: pct,
               updatedAt: Date.now(),
             };
-          });
+          }).catch(() => undefined);
         },
       };
 
       let result: OrchestratorDriverResult;
       try {
-        result = await driver.generate(driverInput);
+        // Driver polling has its own shorter limits. This also bounds non-returning RPCs,
+        // downloads and a driver that never acknowledges an abort.
+        const { signal } = abortController;
+        signal.throwIfAborted();
+        let rejectStall!: (error: Error) => void;
+        const stalled = new Promise<never>((_, reject) => { rejectStall = reject; });
+        let grace: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = () => {
+          grace = setTimeout(() => {
+            // Late completion is possible. Wait for a claim instead of paying for a second job.
+            submissionObserved = true;
+            rejectStall(new Error('浏览器未响应停止请求，已结束等待，提交结果待确认'));
+          }, 3_000);
+          grace.unref?.();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        const deadline = setTimeout(() => {
+          submissionObserved = true;
+          abortController.abort('generation_timeout');
+        }, 12 * 60_000);
+        deadline.unref?.();
+        try {
+          result = await Promise.race([driver.generate(driverInput), stalled]);
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+          clearTimeout(deadline);
+          if (grace) clearTimeout(grace);
+        }
       } finally {
         attemptActive = false;
       }
@@ -839,7 +871,10 @@ export class SegmentExecutionCoordinator {
           segmentId,
           email: currentEmail,
           clientId,
-          result,
+          result: submissionObserved && (result.alreadySubmitted === undefined || abortController.signal.aborted)
+            ? { ...result, alreadySubmitted: true }
+            : result,
+          signal: abortController.signal,
           abortedByStop:
             this.deps.isPipelineStopping() ||
             (abortController.signal.aborted && abortController.signal.reason !== 'client_disconnected'),
@@ -850,6 +885,7 @@ export class SegmentExecutionCoordinator {
         return;
       }
 
+      submissionObserved = true;
       if (!result.downloadedFilePath) {
         this.ledger.release(currentEmail, segmentId);
         await this.handleSegmentFailure({
@@ -860,13 +896,28 @@ export class SegmentExecutionCoordinator {
           result: {
             ...result,
             ok: false,
+            alreadySubmitted: true,
             error: 'Driver returned ok=true without downloadedFilePath',
           },
+          signal: abortController.signal,
           abortedByStop: false,
           cooldownMs,
           effectiveCost,
           requireZeroCredits,
         });
+        return;
+      }
+
+      const live = this.projectService.getProject(projectId)?.segments.find(s => s.id === segmentId);
+      if (!live || live.assignedClientId !== clientId || live.segmentText !== segment.segmentText ||
+          live.renderedPrompt !== segment.renderedPrompt || live.startAssetId !== segment.startAssetId ||
+          live.endAssetId !== segment.endAssetId || live.targetDurationSec !== segment.targetDurationSec) {
+        this.ledger.release(currentEmail, segmentId);
+        if (live?.assignedClientId === clientId) {
+          await this.projectService.updateSegmentState(projectId, segmentId, cur => ({
+            ...cur, status: 'needs_check', error: '生成期间内容已改变，旧结果未覆盖当前片段', updatedAt: Date.now(),
+          }), { broadcastProject: true });
+        }
         return;
       }
 
@@ -912,6 +963,7 @@ export class SegmentExecutionCoordinator {
 
       const executedModelId = result.actualModelId ?? effectiveModelId;
       const finalized = await this.finalizeDownloadedSegmentClip({
+        signal: abortController.signal,
         projectId,
         segmentId,
         clientId,
@@ -924,8 +976,6 @@ export class SegmentExecutionCoordinator {
         downloadUrl: result.downloadUrl,
         actualCreditsDelta: rawActualDelta,
         appliedDurationSec: result.appliedDurationSec ?? null,
-        postRunCreditsAfter: result.creditsAfter,
-        reservedCostForThisSegment: effectiveCost,
         pageUrl: postGeneratePageUrl,
         finalizeAfter: false,
       });
@@ -1022,8 +1072,10 @@ export class SegmentExecutionCoordinator {
           mediaId: null,
           downloadUrl: null,
           downloadedFilePath: null,
+          alreadySubmitted: submissionObserved,
           error: message,
         },
+        signal: abortController.signal,
         abortedByStop:
           this.deps.isPipelineStopping() ||
           (abortController.signal.aborted && abortController.signal.reason !== 'client_disconnected'),
@@ -1068,14 +1120,13 @@ export class SegmentExecutionCoordinator {
     downloadUrl: string | null;
     actualCreditsDelta?: number | null;
     appliedDurationSec?: number | null;
-    postRunCreditsAfter?: number | null;
-    reservedCostForThisSegment?: number;
     pageUrl?: string | null;
     claimTokens?: ReadonlyArray<string>;
     logLabel?: string;
     finalizeAfter?: boolean;
-    /** When true (e.g. manual clip claim or stopped pipeline), retain Speech-QA-failed clips in `needs_check` instead of deleting for auto-retry. */
-    retainOnSpeechQaFail?: boolean;
+    signal?: AbortSignal;
+    /** Manual claims are always advisory and never start another generation. */
+    skipSpeechRetry?: boolean;
   }): Promise<{ status: VideoSegment['status']; segment: VideoSegment | null }> {
     const {
       projectId,
@@ -1089,13 +1140,11 @@ export class SegmentExecutionCoordinator {
       downloadUrl,
       actualCreditsDelta,
       appliedDurationSec,
-      postRunCreditsAfter,
-      reservedCostForThisSegment,
       pageUrl,
       claimTokens,
       logLabel,
       finalizeAfter,
-      retainOnSpeechQaFail,
+      skipSpeechRetry,
     } = params;
     const currentEmail = normalizeEmail(params.email);
     const project = this.projectService.getProject(projectId);
@@ -1116,7 +1165,7 @@ export class SegmentExecutionCoordinator {
     const projectOutputDir = this.resolveProjectOutputDir(project);
     const relocated = await relocateClip({
       sourcePath: downloadedFilePath,
-      preservePrevious: true,
+      preservePrevious: !segment.qaFallback || !fs.existsSync(segment.qaFallback.videoPath),
       projectOutputDir,
       segmentIndex: segment.segmentIndex,
       segmentId: segment.id,
@@ -1133,6 +1182,7 @@ export class SegmentExecutionCoordinator {
     let edgeMetrics: ExtractedEdgeSilenceMetrics | null = null;
     try {
       edgeMetrics = await extractEdgeSilenceMetrics(relocated.targetPath, {
+        signal: AbortSignal.timeout(30_000),
         ffmpegPath: resolvedBins.ffmpegPath ?? undefined,
         ffprobePath: resolvedBins.ffprobePath ?? undefined,
         silenceOptions,
@@ -1146,7 +1196,7 @@ export class SegmentExecutionCoordinator {
       (await probeVideoClip(
         relocated.targetPath,
         resolvedBins.ffprobePath ?? undefined,
-        { ffmpegPath: resolvedBins.ffmpegPath ?? undefined },
+        { ffmpegPath: resolvedBins.ffmpegPath ?? undefined, signal: AbortSignal.timeout(15_000) },
       ));
     const executedModelSpec = findModelSpec(
       executedModelId ?? project.modelId,
@@ -1211,7 +1261,9 @@ export class SegmentExecutionCoordinator {
         }
       }
 
-      for (const sibling of latestForDupCheck.segments) {
+      for (const original of latestForDupCheck.segments) {
+        const sibling = original.qaFallback
+          ? { ...original, ...original.qaFallback, status: 'ready' as const } : original;
         if (sibling.id === segmentId) continue;
         if (sibling.status === 'pending' || sibling.status === 'failed' || isSegmentActiveStatus(sibling.status)) {
           continue;
@@ -1244,7 +1296,9 @@ export class SegmentExecutionCoordinator {
         for (const otherProj of allProjects) {
           if (otherProj.id === projectId) continue;
           const otherMap = this.projectClipFingerprints.get(otherProj.id);
-          for (const otherSeg of otherProj.segments) {
+          for (const original of otherProj.segments) {
+            const otherSeg = original.qaFallback
+              ? { ...original, ...original.qaFallback, status: 'ready' as const } : original;
             if (otherSeg.status === 'pending' || otherSeg.status === 'failed' || isSegmentActiveStatus(otherSeg.status)) {
               continue;
             }
@@ -1300,12 +1354,13 @@ export class SegmentExecutionCoordinator {
 
     const preDupError = await runLockedDupCheck();
 
+    const reviewText = speechReviewText(segment.segmentText);
     let speechQaReport: SegmentSpeechQaReport | null = null;
     if (
       !preDupError &&
       qc.status === 'ok' &&
       settings.speechQa?.enabled !== false &&
-      segment.segmentText.trim().length > 0
+      /[\p{L}\p{N}]/u.test(reviewText)
     ) {
       let signals: {
         hasVad: boolean;
@@ -1322,12 +1377,15 @@ export class SegmentExecutionCoordinator {
         alignmentConfidence: null,
         unalignedTrailingRatio: null,
       };
+      const timeout = AbortSignal.timeout(30_000);
+      const inspectionSignal = params.signal ? AbortSignal.any([params.signal, timeout]) : timeout;
       try {
         signals = await this.subtitleStudioService.inspectSpeechSignals(
           relocated.targetPath,
-          segment.segmentText,
+          reviewText,
           project.languageId,
           {
+            signal: inspectionSignal,
             autoUseMmsVerify: settings.speechQa.autoUseMmsVerify,
             clipDurationMs: edgeMetrics?.clipDurationMs ?? probe.durationMs,
             targetDurationSec: segment.targetDurationSec,
@@ -1360,7 +1418,7 @@ export class SegmentExecutionCoordinator {
 
       speechQaReport = evaluateSpeechCompletenessFromMetrics(
         {
-          scriptText: segment.segmentText,
+          scriptText: reviewText,
           languageId: project.languageId,
           targetDurationSec: segment.targetDurationSec,
           appliedDurationSec: appliedDurationSec ?? null,
@@ -1377,6 +1435,12 @@ export class SegmentExecutionCoordinator {
         },
         settings.speechQa,
       );
+      if (inspectionSignal.aborted || (!edgeMetrics && (!signals.hasVad || signals.vadSpeechMs == null))) {
+        speechQaReport = {
+          ...speechQaReport, passed: true, status: 'warn', severity: 'warn',
+          reasonCodes: ['analysis_unavailable'], summary: '语音分析不可用，建议复听',
+        };
+      }
     }
 
     const collectClaimTokens = (): string[] => {
@@ -1386,77 +1450,18 @@ export class SegmentExecutionCoordinator {
       if (Array.isArray(claimTokens)) {
         for (const token of claimTokens) {
           if (typeof token === 'string' && token.trim() && token.trim() !== '__baseline_recorded__') {
-            tokenSet.add(token.trim());
+            const value = token.trim();
+            tokenSet.add(platform === 'vids' ? normalizeFlowMediaUrlKey(value) ?? value : value);
           }
         }
       }
       return Array.from(tokenSet);
     };
 
-    const computeClusterPostSettleAvailableCredits = (): {
-      maxSingleAccountAvailableCredits: number;
-      hasUnlimitedOnlineWorker: boolean;
-    } => {
-      const browsers = this.deps.getBrowsers();
-      const seenEmails = new Set<string>();
-      let maxSingle = 0;
-      let hasUnlimitedOnlineWorker = false;
-      for (const b of browsers) {
-        if (b.visualState === 'offline' || !b.online) continue;
-        const flowCapable = b.supportsTabWorkers
-          ? b.services.flow.enabled || b.creditsBalance !== null
-          : b.pageMode === 'flow';
-        if (!flowCapable) continue;
-        if (
-          b.services.flow.status === 'ready' &&
-          (b.services.flow.activeModelCost === 0 ||
-            Boolean(
-              b.services.flow.activeModelId &&
-                String(b.services.flow.activeModelId).includes('low_priority'),
-            ))
-        ) {
-          hasUnlimitedOnlineWorker = true;
-        }
-        const key = normalizeEmail(b.email);
-        if (!key || seenEmails.has(key)) continue;
-        seenEmails.add(key);
-        let singleAvail = 0;
-        if (
-          key === currentEmail &&
-          postRunCreditsAfter !== null &&
-          postRunCreditsAfter !== undefined &&
-          Number.isFinite(postRunCreditsAfter)
-        ) {
-          const otherReserved = Math.max(
-            0,
-            this.ledger.getReservedCredits(key) - (reservedCostForThisSegment ?? 0),
-          );
-          singleAvail = Math.max(0, postRunCreditsAfter - otherReserved);
-        } else {
-          const avail =
-            this.ledger.getAvailableCredits(key) ??
-            (b.creditsBalance !== null && Number.isFinite(b.creditsBalance)
-              ? Math.max(0, b.creditsBalance - this.ledger.getReservedCredits(key))
-              : null);
-          if (avail !== null) {
-            singleAvail = Math.max(0, avail);
-          }
-        }
-        if (singleAvail > maxSingle) {
-          maxSingle = singleAvail;
-        }
-      }
-      return {
-        maxSingleAccountAvailableCredits: maxSingle,
-        hasUnlimitedOnlineWorker,
-      };
-    };
-
     const runPersist = async (): Promise<{
       status: VideoSegment['status'];
       segment: VideoSegment | null;
       rejectedForSpeechQaRetry: boolean;
-      retainedNeedsCheckClip: boolean;
     }> => {
       return this.withProjectClipLock(projectId, async () => {
         const duplicateError = preDupError ?? (await findDuplicateError());
@@ -1476,6 +1481,7 @@ export class SegmentExecutionCoordinator {
             (seg) => ({
               ...seg,
               status: finalSegStatus,
+              awaitingClaim: false,
               progress: 100,
               ...(clientId ? { assignedClientId: clientId } : {}),
               assignedEmail: currentEmail,
@@ -1491,22 +1497,18 @@ export class SegmentExecutionCoordinator {
             { broadcastProject: true },
           );
           return {
-            status: finalSegStatus,
+            status: savedUpdate?.segment.status ?? finalSegStatus,
             segment: savedUpdate?.segment ?? null,
             rejectedForSpeechQaRetry: false,
-            retainedNeedsCheckClip: false,
           };
         }
 
-        if (speechQaReport && !speechQaReport.passed) {
-          projectMap.delete(segmentId);
-          const currentQaRetries = segment.qaRetryCount ?? 0;
-          const maxQaRetries = settings.speechQa?.maxQaRetries ?? 1;
-
+        if (speechQaReport && !speechQaReport.passed &&
+            (segment.qaRetryCount ?? 0) === 0 && (settings.speechQa?.maxQaRetries ?? 1) > 0 &&
+            !skipSpeechRetry && !params.signal?.aborted && !this.deps.isPipelineStopping() && !this.deps.isShutdown()) {
           const projModelSpec = findModelSpec(project.modelId, settings.modelSpecs);
           const needsDurationComp =
             probe.durationMs < segment.targetDurationSec * 1000 - 500 ||
-            speechQaReport.reasonCodes.includes('low_alignment_confidence') ||
             speechQaReport.reasonCodes.includes('low_speech_coverage') ||
             speechQaReport.reasonCodes.includes('duration_shortfall_cutoff') ||
             speechQaReport.reasonCodes.includes('speech_cutoff_at_eof');
@@ -1529,71 +1531,14 @@ export class SegmentExecutionCoordinator {
                 })
               : 0;
 
-          if (currentQaRetries < maxQaRetries && !retainOnSpeechQaFail) {
-            const { maxSingleAccountAvailableCredits, hasUnlimitedOnlineWorker } =
-              computeClusterPostSettleAvailableCredits();
-            const needsCreditCheck =
-              platform === 'flow' &&
-              projModelSpec.quotaType === 'credits' &&
-              !projModelSpec.isUnlimited &&
-              nextEstimatedCredits > 0;
-
-            if (
-              needsCreditCheck &&
-              !hasUnlimitedOnlineWorker &&
-              maxSingleAccountAvailableCredits < nextEstimatedCredits
-            ) {
-              const creditErr = `语音质检未通过（${speechQaReport.summary}），但在线单账号最高可用积分不足（单号最高 ${maxSingleAccountAvailableCredits} < 重跑所需 ${nextEstimatedCredits}），已转入人工核查`;
-              const savedUpdate = await this.projectService.updateSegmentState(
-                projectId,
-                segmentId,
-                (seg) => {
-                  const canPopulateAutoTrim =
-                    detectedTrimStartMs !== undefined &&
-                    detectedTrimEndMs !== undefined &&
-                    seg.autoTrimSilence !== false &&
-                    seg.trimStartMs == null &&
-                    seg.trimEndMs == null;
-
-                  return {
-                    ...seg,
-                    status: 'needs_check',
-                    progress: 100,
-                    ...(clientId ? { assignedClientId: clientId } : {}),
-                    assignedEmail: currentEmail,
-                    ...(browserLabel !== undefined ? { assignedBrowserLabel: browserLabel } : {}),
-                    mediaId: mediaId ?? seg.mediaId,
-                    sourceUrlKey: curUrlKey,
-                    videoPath: relocated.targetPath,
-                    actualDurationMs: probe.durationMs,
-                    ...(detectedTrimStartMs !== undefined ? { detectedTrimStartMs } : {}),
-                    ...(detectedTrimEndMs !== undefined ? { detectedTrimEndMs } : {}),
-                    ...(canPopulateAutoTrim
-                      ? {
-                          trimStartMs: detectedTrimStartMs,
-                          trimEndMs: detectedTrimEndMs,
-                        }
-                      : {}),
-                    ...(actualCreditsDelta !== undefined ? { actualCreditsDelta } : {}),
-                    speechQaStatus: 'failed',
-                    speechQaReport,
-                    failoverNote: null,
-                    error: creditErr,
-                    updatedAt: Date.now(),
-                  };
-                },
-                { broadcastProject: true },
-              );
-              return {
-                status: 'needs_check',
-                segment: savedUpdate?.segment ?? null,
-                rejectedForSpeechQaRetry: false,
-                retainedNeedsCheckClip: true,
-              };
-            }
-
-            const nextQaRetryCount = currentQaRetries + 1;
-            const retryDiagnostic = `语音质检未通过（${speechQaReport.summary}），正在自动重跑 (${nextQaRetryCount}/${maxQaRetries})`;
+          const historyDir = path.join(path.dirname(relocated.targetPath), 'history');
+          const backupPath = path.join(historyDir, path.basename(relocated.targetPath, '.mp4') + '.' + crypto.randomUUID() + '.qa.mp4');
+          const backedUp = await fs.promises.mkdir(historyDir, { recursive: true })
+            .then(() => fs.promises.copyFile(relocated.targetPath, backupPath, fs.constants.COPYFILE_EXCL))
+            .then(() => true, () => false);
+          if (backedUp && !params.signal?.aborted && !this.deps.isPipelineStopping()) {
+            projectMap.delete(segmentId);
+            const retryDiagnostic = '疑似漏读，已保留原片，安排一次补跑';
             const savedUpdate = await this.projectService.updateSegmentState(
               projectId,
               segmentId,
@@ -1618,11 +1563,27 @@ export class SegmentExecutionCoordinator {
                 ...(actualCreditsDelta !== undefined ? { actualCreditsDelta } : {}),
                 targetDurationSec: nextTargetDurationSec,
                 estimatedCredits: nextEstimatedCredits,
-                qaRetryCount: nextQaRetryCount,
+                awaitingClaim: false,
+                qaRetryCount: 1,
+                qaFallback: {
+                  videoPath: backupPath,
+                  actualDurationMs: probe.durationMs,
+                  targetDurationSec: seg.targetDurationSec,
+                  estimatedCredits: seg.estimatedCredits,
+                  assignedClientId: clientId ?? seg.assignedClientId,
+                  assignedEmail: currentEmail,
+                  assignedPlatform: platform,
+                  assignedBrowserLabel: browserLabel ?? seg.assignedBrowserLabel,
+                  mediaId: mediaId ?? seg.mediaId,
+                  sourceUrlKey: curUrlKey,
+                  detectedTrimStartMs, detectedTrimEndMs,
+                  trimStartMs: seg.trimStartMs ?? (seg.autoTrimSilence !== false ? detectedTrimStartMs : null),
+                  trimEndMs: seg.trimEndMs ?? (seg.autoTrimSilence !== false ? detectedTrimEndMs : null),
+                },
                 speechQaStatus: 'retrying',
                 speechQaReport,
                 failoverNote: retryDiagnostic,
-                error: speechQaReport.summary,
+                error: null,
                 updatedAt: Date.now(),
               }),
               { broadcastProject: true },
@@ -1631,62 +1592,12 @@ export class SegmentExecutionCoordinator {
               status: 'pending',
               segment: savedUpdate?.segment ?? null,
               rejectedForSpeechQaRetry: true,
-              retainedNeedsCheckClip: false,
             };
           }
 
-          const exhaustedErr = retainOnSpeechQaFail && currentQaRetries < maxQaRetries
-            ? `语音质检未通过（${speechQaReport.summary}），已保留认领成片供试看采纳或手动重跑`
-            : `语音质检未通过且已达自动重跑上限 (${maxQaRetries}/${maxQaRetries})：${speechQaReport.summary}`;
-          const savedUpdate = await this.projectService.updateSegmentState(
-            projectId,
-            segmentId,
-            (seg) => {
-              const canPopulateAutoTrim =
-                detectedTrimStartMs !== undefined &&
-                detectedTrimEndMs !== undefined &&
-                seg.autoTrimSilence !== false &&
-                seg.trimStartMs == null &&
-                seg.trimEndMs == null;
-
-              return {
-                ...seg,
-                status: 'needs_check',
-                progress: 100,
-                ...(clientId ? { assignedClientId: clientId } : {}),
-                assignedEmail: currentEmail,
-                ...(browserLabel !== undefined ? { assignedBrowserLabel: browserLabel } : {}),
-                mediaId: mediaId ?? seg.mediaId,
-                sourceUrlKey: curUrlKey,
-                videoPath: relocated.targetPath,
-                actualDurationMs: probe.durationMs,
-                ...(detectedTrimStartMs !== undefined ? { detectedTrimStartMs } : {}),
-                ...(detectedTrimEndMs !== undefined ? { detectedTrimEndMs } : {}),
-                ...(canPopulateAutoTrim
-                  ? {
-                      trimStartMs: detectedTrimStartMs,
-                      trimEndMs: detectedTrimEndMs,
-                    }
-                  : {}),
-                ...(actualCreditsDelta !== undefined ? { actualCreditsDelta } : {}),
-                speechQaStatus: 'failed',
-                speechQaReport,
-                failoverNote: null,
-                error: exhaustedErr,
-                updatedAt: Date.now(),
-              };
-            },
-            { broadcastProject: true },
-          );
-          return {
-            status: 'needs_check',
-            segment: savedUpdate?.segment ?? null,
-            rejectedForSpeechQaRetry: false,
-            retainedNeedsCheckClip: true,
-          };
         }
 
-        // Passed all QC + Speech QA checks -> register fingerprint and mark ready.
+        // Speech notices never block a technically valid, distinct video.
         projectMap.set(segmentId, {
           segmentIndex: segment.segmentIndex,
           mediaId: curRealMediaId,
@@ -1707,7 +1618,7 @@ export class SegmentExecutionCoordinator {
 
             const isCrossBrowserFailoverAudit =
               typeof seg.failoverNote === 'string' &&
-              /(由其他浏览器接管|切换其他(?:可用)?浏览器)/.test(seg.failoverNote);
+              TAKEOVER_AUDIT_RE.test(seg.failoverNote);
             const shouldClearTransientNote =
               typeof seg.failoverNote === 'string' && !isCrossBrowserFailoverAudit;
 
@@ -1731,12 +1642,12 @@ export class SegmentExecutionCoordinator {
                     trimEndMs: detectedTrimEndMs,
                   }
                 : {}),
+              awaitingClaim: false,
+              qaFallback: null,
               speechQaStatus: speechQaReport
-                ? speechQaReport.status === 'warn'
-                  ? 'warn'
-                  : 'passed'
-                : (seg.speechQaStatus ?? 'pending'),
-              ...(speechQaReport ? { speechQaReport } : {}),
+                ? !speechQaReport.passed ? 'failed' : speechQaReport.status === 'warn' ? 'warn' : 'passed'
+                : 'pending',
+              speechQaReport,
               ...(shouldClearTransientNote ? { failoverNote: null } : {}),
               error: null,
               updatedAt: Date.now(),
@@ -1748,7 +1659,6 @@ export class SegmentExecutionCoordinator {
           status: 'ready',
           segment: savedUpdate?.segment ?? null,
           rejectedForSpeechQaRetry: false,
-          retainedNeedsCheckClip: false,
         };
       });
     };
@@ -1772,10 +1682,8 @@ export class SegmentExecutionCoordinator {
 
     if (dupResult.rejectedForSpeechQaRetry) {
       this.clearSegmentClipFingerprint(projectId, segmentId);
-      this.retainedNeedsCheckClaims.delete(segmentId);
       this.submittedOrphanBySegment.delete(segmentId);
       this.submissionTelemetryBySegment.delete(segmentId);
-      await archiveClip(relocated.targetPath, 'qa');
 
       if ((platform === 'flow' || platform === 'vids') && currentEmail) {
         const rejectedTokens = collectClaimTokens();
@@ -1798,21 +1706,6 @@ export class SegmentExecutionCoordinator {
       if (this.deps.isBatchActive()) {
         this.deps.refreshBatchOnQaReject();
       }
-    } else if (dupResult.retainedNeedsCheckClip) {
-      this.clearSegmentClipFingerprint(projectId, segmentId);
-      this.submittedOrphanBySegment.delete(segmentId);
-      this.submissionTelemetryBySegment.delete(segmentId);
-      const claimTokensList = collectClaimTokens();
-      if ((platform === 'flow' || platform === 'vids') && currentEmail && claimTokensList.length > 0) {
-        this.retainedNeedsCheckClaims.set(segmentId, {
-          email: currentEmail,
-          pageKey: resolvedClaimPageKey,
-          tokens: claimTokensList,
-        });
-      }
-      if (this.deps.isBatchActive()) {
-        this.deps.refreshBatchOnQaReject();
-      }
     }
 
     if (finalSegStatus === 'ready') {
@@ -1825,7 +1718,7 @@ export class SegmentExecutionCoordinator {
         : undefined;
       this.deps.promoteCanaryForSegment(projectId, segmentId, startAsset?.sha256 ?? null);
 
-      if ((platform === 'flow' || platform === 'vids') && currentEmail) {
+      if (updatedSeg?.videoPath === relocated.targetPath && currentEmail) {
         const claimedTokens = collectClaimTokens();
         if (claimedTokens.length > 0) {
           const claimPageKey = resolvedClaimPageKey;
@@ -1844,15 +1737,17 @@ export class SegmentExecutionCoordinator {
       }
     }
 
-    const failedSpeechQa =
-      dupResult.rejectedForSpeechQaRetry || dupResult.retainedNeedsCheckClip;
+    const speechNotice = dupResult.rejectedForSpeechQaRetry ||
+      updatedSeg?.speechQaStatus === 'warn' || updatedSeg?.speechQaStatus === 'failed';
     await this.persistence
       .appendLog(
-        failedSpeechQa ? 'warn' : 'info',
+        speechNotice || finalSegStatus === 'needs_check' ? 'warn' : 'info',
         'pipeline',
-        failedSpeechQa
-          ? `片段 #${segment.segmentIndex + 1} 语音质检未通过 (${project.name}): ${speechQaReport?.summary ?? ''}`
-          : `片段 #${segment.segmentIndex + 1} ${logLabel ?? '生成完成'} (${project.name})`,
+        speechNotice
+          ? `片段 #${segment.segmentIndex + 1} ${dupResult.rejectedForSpeechQaRetry ? '疑似漏读，安排一次补跑' : '语音提示，保留成片'} (${project.name})：${updatedSeg?.speechQaReport?.summary ?? ''}`
+          : finalSegStatus === 'needs_check'
+            ? `片段 #${segment.segmentIndex + 1} 待检查 (${project.name})：${updatedSeg?.error ?? '质检未通过'}`
+            : `片段 #${segment.segmentIndex + 1} ${logLabel ?? '生成完成'} (${project.name})`,
         {
           projectId,
           segmentId,
@@ -1983,7 +1878,7 @@ export class SegmentExecutionCoordinator {
       return (
         !this.deps.hasInFlightSegment(s.id) &&
         !s.videoPath &&
-        (s.status === 'pending' || s.status === 'needs_check' || s.status === 'failed')
+        ((s.status === 'pending' && !options.silent) || s.status === 'needs_check' || s.status === 'failed')
       );
     };
 
@@ -2049,7 +1944,7 @@ export class SegmentExecutionCoordinator {
     let inProgressCount = 0;
     let ambiguousCount = 0;
     let skippedErrorCount = 0;
-    const retainClaimedQaFail = options.silent !== true || !this.deps.isPipelineRunning();
+    const skipClaimRetry = options.silent !== true || !this.deps.isPipelineRunning();
 
     const remainingSegmentIds = new Set(unfinishedTargets.map((t) => t.segmentId));
 
@@ -2144,6 +2039,8 @@ export class SegmentExecutionCoordinator {
           remainingSegmentIds.delete(target.segmentId);
           continue;
         }
+        if (live.awaitingClaim && ((live.assignedEmail && normalizeEmail(live.assignedEmail) !== email) ||
+            (live.assignedClientId && live.assignedClientId !== worker.clientId))) continue;
         const tele = this.submissionTelemetryBySegment.get(target.segmentId);
         if (tele && (tele.assignedClientId !== worker.clientId || tele.assignedTabId !== flowTabId ||
             (tele.pageKey && tele.pageKey !== 'flow_root' && tele.pageKey !== pageKey))) continue;
@@ -2163,7 +2060,8 @@ export class SegmentExecutionCoordinator {
           assetSignature: tele?.assetSignature ?? null,
         });
       }
-      if (remainingTargets.length === 0) break;
+      // An account mismatch only excludes this browser. The owner may be last in the pool.
+      if (remainingTargets.length === 0) continue;
 
       const scanObsAt = Date.now();
       const normalizedScanTiles: ClaimableFlowTile[] = tiles.map((t) => ({
@@ -2368,7 +2266,7 @@ export class SegmentExecutionCoordinator {
 
         try {
           const seq = String(match.segment.segmentIndex + 1).padStart(3, '0');
-          const resolvedMediaId = normalizeRealMediaId(tileMediaId) ?? tileMediaId ?? undefined;
+          const resolvedMediaId = normalizeRealMediaId(tileMediaId) ?? tileMediaId ?? match.tile.asbToken ?? undefined;
           const dl = await new CdpSessionRelay(
             this.wsGateway,
             worker.clientId,
@@ -2377,6 +2275,7 @@ export class SegmentExecutionCoordinator {
             url: videoSrc,
             filename: `flow-vids-studio/${project.id}/seg_${seq}_${match.segment.segmentId}.mp4`,
             mediaId: resolvedMediaId,
+            retryTransient: true,
           });
 
           const extraTokens = extractClaimTokensFromTile({
@@ -2400,8 +2299,9 @@ export class SegmentExecutionCoordinator {
             claimTokens: [...match.claimTokens, ...extraTokens],
             logLabel: '自动认领完成',
             finalizeAfter: false,
-            retainOnSpeechQaFail: retainClaimedQaFail,
+            skipSpeechRetry: skipClaimRetry || !segmentIdFilter,
           });
+          if (finalized.status === 'pending') remainingSegmentIds.delete(match.segment.segmentId);
           if (finalized.status === 'ready') {
             claimedCount += 1;
             remainingSegmentIds.delete(match.segment.segmentId);
@@ -2524,13 +2424,19 @@ export class SegmentExecutionCoordinator {
       for (const t of targets) {
         if (!remainingIds.has(t.segmentId)) continue;
         const live = liveSegMap.get(t.segmentId);
-        if (!live || live.status === 'ready' || (!allowInFlightTarget && this.deps.hasInFlightSegment(live.id))) {
+        if (!live || live.status === 'ready' || live.videoPath || live.status === 'qc_checking' ||
+            (!allowInFlightTarget && this.deps.hasInFlightSegment(live.id))) {
           remainingIds.delete(t.segmentId);
           continue;
         }
+        if (live.awaitingClaim && ((live.assignedEmail && normalizeEmail(live.assignedEmail) !== email) ||
+            (live.assignedClientId && live.assignedClientId !== worker.clientId))) continue;
+        const submission = this.submissionTelemetryBySegment.get(t.segmentId);
+        if (submission && (submission.assignedClientId !== worker.clientId ||
+            submission.assignedTabId !== vidsTabId)) continue;
         activeTargets.push({ ...t, mediaId: live.mediaId, status: live.status });
       }
-      if (activeTargets.length === 0) break;
+      if (activeTargets.length === 0) continue;
 
       type VidsScannedCard = {
         generationId?: string | null;
@@ -2578,15 +2484,20 @@ export class SegmentExecutionCoordinator {
             skippedErrorCount += 1;
             continue;
           }
+          const gid = String(card.generationId ?? card.mediaId ?? '').trim() || null;
+          if (gid && excludedTokens.has(gid)) continue;
           if (card.inProgress || card.hasProgress) {
+            const target = activeTargets[0]!;
+            const knownId = normalizeRealMediaId(target.mediaId);
+            if (gid && knownId && gid !== knownId) continue;
+            if (gid && this.vidsBaselineBySegment.get(target.segmentId)?.genIds.includes(gid)) continue;
             hasAnyInProgressCard = true;
             continue;
           }
           const src = String(card.videoSrc ?? card.src ?? card.url ?? '').trim();
-          const gid = String(card.generationId ?? card.mediaId ?? '').trim() || null;
           if (!src.startsWith('https://')) continue;
           const urlKey = normalizeFlowMediaUrlKey(src) ?? src;
-          if ((gid && excludedTokens.has(gid)) || excludedTokens.has(src) || excludedTokens.has(urlKey)) {
+          if (excludedTokens.has(src) || excludedTokens.has(urlKey)) {
             continue;
           }
           const rawPrompt = String(card.prompt ?? card.promptText ?? '').trim();
@@ -2597,7 +2508,8 @@ export class SegmentExecutionCoordinator {
           });
         }
 
-        if (hasAnyInProgressCard && activeTargets.length === 1) {
+        if (hasAnyInProgressCard && activeTargets.length === 1 &&
+            !readyCards.some((card) => card.mediaId && card.mediaId === activeTargets[0]?.mediaId)) {
           const onlyTarget = activeTargets[0]!;
           await this.projectService.updateSegmentState(
             project.id,
@@ -2644,7 +2556,9 @@ export class SegmentExecutionCoordinator {
           const normSeg = normalizeClaimText(t.segmentText);
           const normRendered = normalizeClaimText(t.renderedPrompt);
           const matchingCards = readyCards.filter((c) => {
-            if (usedCardSrcs.has(c.videoSrc) || !c.normPrompt) return false;
+            const prior = this.vidsBaselineBySegment.get(t.segmentId);
+            if (normalizeRealMediaId(t.mediaId) || usedCardSrcs.has(c.videoSrc) || !c.normPrompt ||
+                (c.mediaId && prior?.genIds.includes(c.mediaId)) || prior?.videoSrcs.includes(c.videoSrc)) return false;
             return (
               (normSeg.length >= 6 && c.normPrompt.includes(normSeg)) ||
               (normRendered.length >= 6 && c.normPrompt === normRendered)
@@ -2666,19 +2580,10 @@ export class SegmentExecutionCoordinator {
         if (remainingForWorker.length === 1 && unconsumedCards.length >= 1) {
           const t = remainingForWorker[0]!;
           const segBase = this.vidsBaselineBySegment.get(t.segmentId);
-          const liveSeg = liveSegMap.get(t.segmentId);
-          const assignedToThisWorker =
-            liveSeg?.assignedClientId === worker.clientId ||
-            (Boolean(email) && normalizeEmail(liveSeg?.assignedEmail ?? '') === email);
-          const freshCards = segBase
-            ? unconsumedCards.filter(
-                (c) =>
-                  !(c.mediaId && segBase.genIds.includes(c.mediaId)) &&
-                  !segBase.videoSrcs.includes(c.videoSrc),
-              )
-            : (hasBaselineForPage || assignedToThisWorker)
-              ? unconsumedCards
-              : [];
+          const freshCards = !normalizeRealMediaId(t.mediaId) && segBase
+            ? unconsumedCards.filter(c => !(c.mediaId && segBase.genIds.includes(c.mediaId)) &&
+                !segBase.videoSrcs.includes(c.videoSrc) && !c.normPrompt)
+            : [];
           if (freshCards.length === 1) {
             matchedPairs.push({ target: t, card: freshCards[0]! });
             usedCardSrcs.add(freshCards[0]!.videoSrc);
@@ -2714,8 +2619,10 @@ export class SegmentExecutionCoordinator {
               pageUrl: resolvedUrl,
               claimTokens: [card.mediaId ?? '', card.videoSrc].filter(Boolean),
               logLabel: 'Vids 自动认领完成',
+              skipSpeechRetry: !allowInFlightTarget || !this.deps.isPipelineRunning(),
               finalizeAfter: false,
             });
+            if (finalized.status === 'pending') remainingIds.delete(target.segmentId);
             if (finalized.status === 'ready') {
               claimedCount += 1;
               remainingIds.delete(target.segmentId);
@@ -2764,6 +2671,7 @@ export class SegmentExecutionCoordinator {
           workerKey: 'studio--vids',
           method: 'pollVidsGenerationStatus',
           params: {
+            acceptedGenerationId: normalizeRealMediaId(workerTarget.mediaId),
             baselineGenIds: Array.from(baseGenIds),
             baselineVideoSrcs: Array.from(baseVideoSrcs),
           },
@@ -2774,6 +2682,9 @@ export class SegmentExecutionCoordinator {
       scannedBrowsers += 1;
 
       if (pollRes.ready && pollRes.url && pollRes.url.startsWith('https://')) {
+        if (normalizeRealMediaId(workerTarget.mediaId) && pollRes.mediaId !== workerTarget.mediaId) continue;
+        if ((pollRes.mediaId && excludedTokens.has(pollRes.mediaId)) ||
+            excludedTokens.has(normalizeFlowMediaUrlKey(pollRes.url) ?? pollRes.url)) continue;
         try {
           const seq = String(workerTarget.segmentIndex + 1).padStart(3, '0');
           const resolvedMediaId = pollRes.mediaId ?? `vids_${workerTarget.segmentId}`;
@@ -2799,8 +2710,10 @@ export class SegmentExecutionCoordinator {
             pageUrl,
             claimTokens: [pollRes.mediaId ?? '', pollRes.url].filter(Boolean),
             logLabel: 'Vids 超时自动认领完成',
+            skipSpeechRetry: !allowInFlightTarget || !this.deps.isPipelineRunning(),
             finalizeAfter: false,
           });
+          if (finalized.status === 'pending') remainingIds.delete(workerTarget.segmentId);
           if (finalized.status === 'ready') {
             claimedCount += 1;
             remainingIds.delete(workerTarget.segmentId);
@@ -2852,6 +2765,10 @@ export class SegmentExecutionCoordinator {
     serviceErrorCode: BrowserServiceErrorCode | null;
     serviceMessage: string | null;
     noticeMessage: string;
+    pendingReceipt?: boolean;
+    receiptMediaId?: string | null;
+    failureStage?: string;
+    driverErrorCode?: string;
     failoverNote: string;
   }): Promise<void> {
     const {
@@ -2897,15 +2814,17 @@ export class SegmentExecutionCoordinator {
       segmentId,
       (seg) => ({
         ...seg,
-        status: verification ? 'needs_check' : 'pending',
+        status: verification || params.pendingReceipt ? 'needs_check' : 'pending',
         progress: 0,
-        assignedClientId: null,
-        assignedEmail: null,
-        assignedPlatform: null,
-        assignedBrowserLabel: null,
-        ...(verification && seg.speechQaStatus === 'retrying' ? { speechQaStatus: 'failed' as const } : {}),
-        failoverNote: verification ? null : failoverNote,
-        error: verification ? serviceMessage : null,
+        awaitingClaim: Boolean(params.pendingReceipt),
+        ...(params.pendingReceipt && params.receiptMediaId ? { mediaId: params.receiptMediaId } : {}),
+        assignedClientId: params.pendingReceipt ? clientId : null,
+        assignedEmail: params.pendingReceipt ? email : null,
+        assignedPlatform: params.pendingReceipt ? effectivePlatform : null,
+        assignedBrowserLabel: params.pendingReceipt ? seg.assignedBrowserLabel : null,
+        ...((verification || params.pendingReceipt) && seg.speechQaStatus === 'retrying' ? { speechQaStatus: 'failed' as const } : {}),
+        failoverNote: params.pendingReceipt ? '结果待确认，请先认领，避免重复提交' : verification ? null : failoverNote,
+        error: verification || params.pendingReceipt ? serviceMessage : null,
         updatedAt: Date.now(),
       }),
       { broadcastProject: true },
@@ -2927,6 +2846,9 @@ export class SegmentExecutionCoordinator {
         appliedCooldownMs,
         failoverCode: reasonCode,
         serviceErrorCode,
+        stage: params.failureStage,
+        driverErrorCode: params.driverErrorCode,
+        awaitingClaim: Boolean(params.pendingReceipt),
       })
       .catch(() => undefined);
   }
@@ -2937,6 +2859,7 @@ export class SegmentExecutionCoordinator {
     email: string;
     clientId: string;
     result: OrchestratorDriverResult;
+    signal?: AbortSignal;
     abortedByStop: boolean;
     cooldownMs: number;
     effectiveCost?: number;
@@ -2982,7 +2905,18 @@ export class SegmentExecutionCoordinator {
 
     const stopping = this.deps.isPipelineStopping();
 
-    // 1. User requested stop -> return segment cleanly to pending without penalty.
+    // Stopping a local wait does not cancel an accepted remote render.
+    if (abortedByStop && (result.alreadySubmitted || this.submittedOrphanBySegment.has(segmentId))) {
+      await this.projectService.updateSegmentState(projectId, segmentId, seg => ({
+        ...seg, status: 'needs_check', progress: 0, awaitingClaim: true,
+        mediaId: result.mediaId ?? seg.mediaId, assignedEmail: email, assignedClientId: clientId,
+        error: params.signal?.reason === 'generation_timeout'
+          ? '浏览器生成或下载超过 12 分钟，已结束等待。请先认领成片，避免重复提交。'
+          : '已停止等待，原任务可能仍在生成。再次运行时会先查找成片，避免重复提交。',
+        failoverNote: null, updatedAt: Date.now(),
+      }), { broadcastProject: true });
+      return;
+    }
     if (abortedByStop) {
       this.submittedOrphanBySegment.delete(segmentId);
       this.submissionTelemetryBySegment.delete(segmentId);
@@ -3006,7 +2940,7 @@ export class SegmentExecutionCoordinator {
     }
 
     // 2. SILENT CREDIT DEPLETION: never emit error notice unless a 0-credit model loops repeatedly.
-    if (result.failoverCode === 'credits_exhausted') {
+    if (result.failoverCode === 'credits_exhausted' && !result.alreadySubmitted) {
       const isZeroCreditTask = requireZeroCredits === true || effectiveCost === 0;
       if (isZeroCreditTask) {
         const guardCooldownMs = Math.min(cooldownMs, 2 * 60_000);
@@ -3164,6 +3098,7 @@ export class SegmentExecutionCoordinator {
     if (
       result.failoverCode === 'vids_quota_exceeded' ||
       result.failoverCode === 'rate_limited' ||
+      result.failoverCode === 'access_denied' ||
       result.failoverCode === 'auth_expired' ||
       result.failoverCode === 'unusual_activity' ||
       result.failoverCode === 'duration_clamped' ||
@@ -3175,11 +3110,7 @@ export class SegmentExecutionCoordinator {
       const reasonText = result.error ?? effectiveFailoverCode;
       const isVidsDailyLimit =
         effectiveFailoverCode === 'vids_quota_exceeded' &&
-        (result.errorCode === 'DAILY_LIMIT' ||
-          result.errorCode === 'QUOTA_FULL' ||
-          /daily[_\s-]?(?:limit|quota)|reached\s+(?:the|your).*limit|try\s+again\s+tomorrow|已达今日上限|已達今日上限|今日生成已满|已达每日上限|今日配额|配额已满|配额.*用尽|配額.*用盡/i.test(
-            reasonText,
-          ));
+        (result.errorCode === 'DAILY_LIMIT' || VIDS_DAILY_LIMIT_RE.test(reasonText));
 
       const appliedCooldownMs =
         isVidsDailyLimit
@@ -3203,6 +3134,8 @@ export class SegmentExecutionCoordinator {
       const serviceErrorCode: BrowserServiceErrorCode | null =
         effectiveFailoverCode === 'vids_quota_exceeded' || effectiveFailoverCode === 'rate_limited'
           ? 'QUOTA_FULL'
+          : effectiveFailoverCode === 'access_denied'
+            ? 'ACCESS_DENIED'
           : effectiveFailoverCode === 'auth_expired'
             ? 'LOGIN_REQUIRED'
             : effectiveFailoverCode === 'unusual_activity'
@@ -3216,25 +3149,29 @@ export class SegmentExecutionCoordinator {
 
       let serviceMessage: string | null = null;
       let noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 触发 ${effectiveFailoverCode}，已进入冷却并自动切换其他账号继续`;
-      let failoverNote = `账号 ${email} 触发 ${effectiveFailoverCode}，已进入冷却并由其他浏览器接管`;
+      let failoverNote = `账号 ${email} 触发 ${effectiveFailoverCode}，已进入冷却，${WAITING_FOR_TAKEOVER}`;
 
       if (effectiveFailoverCode === 'duration_clamped') {
-        failoverNote = `账号 ${email} 目标时长受限 (duration_clamped)，已进入短暂冷却并切换其他可用浏览器`;
+        failoverNote = `账号 ${email} 目标时长受限 (duration_clamped)，已进入短暂冷却，${WAITING_FOR_TAKEOVER}`;
         noticeMessage = `浏览器 ${browserLabel} (${email}) Flow 目标时长受限，已短暂冷却并自动切换其他浏览器`;
       } else if (effectiveFailoverCode === 'vids_quota_exceeded') {
-        const limitDesc = isVidsDailyLimit ? '触发日配额上限' : '触发限流';
-        serviceMessage = isVidsDailyLimit
-          ? `Vids 今日配额已满，已进入 ${minutes} 分钟冷却`
-          : `Vids 请求过于频繁，已进入 ${minutes} 分钟冷却`;
-        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} ${limitDesc}，已标红冷却并自动切换其他账号继续`;
-        failoverNote = `账号 ${email} ${platformDisplay} ${limitDesc} (${effectiveFailoverCode})，已进入 ${minutes} 分钟冷却并由其他浏览器接管`;
+        const limitDesc = !isVidsDailyLimit ? '触发短期限额'
+          : /monthly|weekly|本月|本周|本週/i.test(reasonText) ? '触发周期配额上限' : '触发日配额上限';
+        const review = quotaReview(reasonText);
+        serviceMessage = `Vids ${isVidsDailyLimit ? review.label : limitDesc}${review.reset}，${minutes} 分钟后复检`;
+        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} ${limitDesc}，已进入冷却，等待可用账号接管`;
+        failoverNote = `账号 ${email} ${platformDisplay} ${limitDesc} (${effectiveFailoverCode})，已进入 ${minutes} 分钟冷却，${WAITING_FOR_TAKEOVER}`;
       } else if (effectiveFailoverCode === 'rate_limited') {
         serviceMessage = `${platformDisplay} 请求过于频繁，已进入 ${minutes} 分钟冷却`;
-        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 触发限流，已标红冷却并自动切换其他账号继续`;
+        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 触发限流，已进入冷却，等待可用账号接管`;
+      } else if (effectiveFailoverCode === 'access_denied') {
+        serviceMessage = `当前账号缺少 ${platformDisplay} 使用权限，请检查账号或共享权限`;
+        noticeMessage = `浏览器 ${browserLabel} (${email}) ${serviceMessage}`;
+        failoverNote = `账号 ${email} 缺少 ${platformDisplay} 使用权限，${WAITING_FOR_TAKEOVER}`;
       } else if (effectiveFailoverCode === 'auth_expired') {
         serviceMessage = `${platformDisplay} 登录已失效，请在浏览器窗口完成登录后重试`;
-        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 登录已失效，已标红暂停并自动切换其他账号继续`;
-        failoverNote = `账号 ${email} 登录已失效 (auth_expired)，已由其他浏览器接管`;
+        noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 登录已失效，等待可用账号接管`;
+        failoverNote = `账号 ${email} 登录已失效 (auth_expired)，${WAITING_FOR_TAKEOVER}`;
       } else if (effectiveFailoverCode === 'unusual_activity') {
         serviceMessage = `${platformDisplay} 触发安全验证，请在浏览器窗口手动处理后重试`;
         noticeMessage = `浏览器 ${browserLabel} (${email}) ${platformDisplay} 提示异常活动或安全验证，已暂停新任务派发。请在浏览器检查后手动恢复`;
@@ -3253,7 +3190,13 @@ export class SegmentExecutionCoordinator {
         rawReasonText: reasonText,
         serviceErrorCode,
         serviceMessage,
-        noticeMessage,
+        failureStage: segForFail?.status,
+        driverErrorCode: result.errorCode,
+        pendingReceipt: result.alreadySubmitted === true,
+        receiptMediaId: result.mediaId,
+        noticeMessage: result.alreadySubmitted && effectiveFailoverCode !== 'unusual_activity'
+          ? `${platformDisplay} 已点击生成后遇到限制，原结果待认领，未转交其他账号重复提交`
+          : noticeMessage,
         failoverNote,
       });
       return;
@@ -3276,20 +3219,30 @@ export class SegmentExecutionCoordinator {
       return;
     }
 
-    // 4.5 Post-submit timeout: attempt immediate bounded auto-claim first, else pause for check (avoids duplicate burn)
+    // Keep the original lease while a matching render is still visible. Never
+    // re-submit or switch tabs to recover a download after an accepted click.
     if (result.alreadySubmitted) {
-      if (!abortedByStop && !stopping) {
-        const worker = this.deps.getWorker(clientId);
-        const targetSvc =
-          effectivePlatform === 'vids' ? worker?.services.vids : worker?.services.flow;
-        if (
-          worker &&
-          worker.supportsTabWorkers &&
-          this.wsGateway.isClientConnected(clientId) &&
-          targetSvc?.status === 'ready' &&
-          targetSvc?.tabId !== null
-        ) {
-          await this.claimBrowserClipsForProject(projectId, {
+      let observedRender = false;
+      const downloadFailed = effectivePlatform === 'flow' && Boolean(result.downloadUrl);
+      // The download handler already exhausted its bounded recovery or received a
+      // terminal rejection. Retain its exact identity instead of matching a sibling.
+      if (!downloadFailed && !abortedByStop && !stopping) {
+        const originalTab = result.assignedTabId ?? this.deps.getWorker(clientId)?.services[effectivePlatform].tabId;
+        const deadline = Date.now() + 60_000;
+        const maxChecks = 6;
+        for (let check = 0; check <= maxChecks; check++) {
+          if (check > 0) {
+            if (Date.now() + 8_000 > deadline || !this.deps.isPipelineRunning()) break;
+            await waitForRender(8_000, undefined, { signal: params.signal }).catch(() => undefined);
+          }
+          const worker = this.deps.getWorker(clientId);
+          const svc = worker?.services[effectivePlatform];
+          if (this.deps.isShutdown() || this.deps.isPipelineStopping() || params.signal?.aborted ||
+              !worker?.supportsTabWorkers || !this.wsGateway.isClientConnected(clientId) ||
+              svc?.status !== 'ready' || originalTab == null || svc.tabId !== originalTab ||
+              (result.assignedClientId && result.assignedClientId !== clientId) ||
+              (email && svc.email && normalizeEmail(svc.email) !== normalizeEmail(email))) break;
+          const recovered = await this.claimBrowserClipsForProject(projectId, {
             clientIds: [clientId],
             segmentIds: [segmentId],
             silent: true,
@@ -3298,9 +3251,22 @@ export class SegmentExecutionCoordinator {
             .getProject(projectId)
             ?.segments.find((s) => s.id === segmentId);
           // A recovered download already ran QA. Preserve a planned retry or retained clip.
-          if (refreshedSeg?.status === 'ready' || refreshedSeg?.videoPath ||
+          if (!refreshedSeg || refreshedSeg.status === 'ready' || refreshedSeg.videoPath ||
               (refreshedSeg?.status === 'pending' && refreshedSeg.speechQaStatus === 'retrying')) {
             return;
+          }
+          if (!recovered || recovered.ambiguousCount > 0) break;
+          if (!recovered.inProgressCount) {
+            if (result.errorCode === 'VIDS_SUBMIT_UNCERTAIN' && check < 2) continue;
+            break;
+          }
+          observedRender = true;
+          if (check < maxChecks) {
+            await this.projectService.updateSegmentState(projectId, segmentId, (cur) => ({
+              ...cur,
+              failoverNote: `原任务仍在渲染，等待成片复检（${check + 1}/${maxChecks}），不会重复提交`,
+              updatedAt: Date.now(),
+            }), { broadcastProject: true });
           }
         }
       }
@@ -3319,6 +3285,7 @@ export class SegmentExecutionCoordinator {
         (seg) => ({
           ...seg,
           status: 'needs_check',
+          awaitingClaim: true,
           progress: 0,
           assignedClientId: clientId,
           assignedEmail: email,
@@ -3328,13 +3295,11 @@ export class SegmentExecutionCoordinator {
           sourceUrlKey: timeoutSourceUrlKey ?? seg.sourceUrlKey ?? null,
           ...(seg.speechQaStatus === 'retrying' ? { speechQaStatus: 'failed' as const } : {}),
           failoverNote:
-            seg.mediaId &&
-            typeof seg.failoverNote === 'string' &&
-            seg.failoverNote.includes('检测到浏览器正在渲染')
-              ? seg.failoverNote
-              : result.errorCode === 'FLOW_SUBMIT_NOT_ACCEPTED'
-                ? '未确认 Flow 是否已接收任务，已暂停重复提交，请先核查浏览器'
-                : `已提交至 ${platformLabel} 但超时未检出成片，为防重复扣分已暂停自动重跑，请核查浏览器或手动重跑`,
+            downloadFailed ? '已生成视频，但下载未完成。已保留媒体编号，请认领原片，无需重新生成' : observedRender
+              ? '曾检测到原任务正在渲染，复检结束仍未取到成片，请先认领成片，防止重复提交'
+              : result.errorCode === 'FLOW_SUBMIT_NOT_ACCEPTED' || result.errorCode === 'VIDS_SUBMIT_UNCERTAIN'
+                ? `未确认 ${platformLabel} 是否已接收任务，已暂停重复提交，请先核查浏览器`
+                : `已提交至 ${platformLabel} 但未检出成片，为防重复提交已暂停自动重跑，请先认领或核查浏览器`,
           error: result.error ?? '已提交但超时未检出成片',
           updatedAt: Date.now(),
         }),
@@ -3344,7 +3309,7 @@ export class SegmentExecutionCoordinator {
         .appendLog(
           'warn',
           'failover',
-          `片段超时已转入人工核查 (${email}): ${result.error ?? 'already_submitted_timeout'}`,
+          `片段 #${(segForFail?.segmentIndex ?? 0) + 1} ${downloadFailed ? '成片下载未完成' : '提交后待核查'} (${email}): ${result.error ?? 'already_submitted_timeout'}`,
           { projectId, segmentId, email },
         )
         .catch(() => undefined);
@@ -3384,7 +3349,7 @@ export class SegmentExecutionCoordinator {
       const minutes = Math.max(1, Math.round(classified.recommendedCooldownMs / 60_000));
       const serviceMessage =
         serviceErrorCode === 'QUOTA_FULL'
-          ? `${platformDisplay} ${classified.reasonCode === 'vids_daily_limit' ? '今日配额已满' : '触发限流'}，已进入 ${minutes} 分钟冷却`
+          ? `${platformDisplay} ${classified.reasonCode === 'vids_daily_limit' ? '触发周期配额上限' : '触发限流'}，已进入 ${minutes} 分钟冷却`
           : serviceErrorCode === 'LOGIN_REQUIRED'
             ? `${platformDisplay} 登录已失效，请在浏览器窗口完成登录后重试`
             : serviceErrorCode === 'VERIFICATION_REQUIRED'
@@ -3404,7 +3369,7 @@ export class SegmentExecutionCoordinator {
         serviceErrorCode,
         serviceMessage,
         noticeMessage: serviceErrorCode === 'VERIFICATION_REQUIRED' ? `浏览器 ${browserLabel} 需安全验证，已暂停新任务派发` :
-          `浏览器 ${browserLabel} (${email}) ${platformDisplay} 触发 ${classified.reasonCode}，已标红冷却并自动切换其他账号继续`,
+          `浏览器 ${browserLabel} (${email}) ${platformDisplay} 触发 ${classified.reasonCode}，已进入冷却，等待可用账号接管`,
         failoverNote: `账号 ${email} 触发 ${classified.reasonCode}，已进入冷却并切换其他浏览器`,
       });
       return;
@@ -3423,6 +3388,48 @@ export class SegmentExecutionCoordinator {
         }),
         { broadcastProject: true },
       );
+      return;
+    }
+
+    // The page failed before any click, or Flow explicitly rejected the audio
+    // after a successful scan ruled out an existing render. Neither calls for a reload.
+    const pageFailure = result.errorCode === 'FLOW_SUBMIT_NOT_ACCEPTED';
+    const audioFailure = result.errorCode === 'FLOW_AUDIO_GENERATION_FAILED';
+    if (effectivePlatform === 'flow' && (pageFailure || audioFailure) &&
+        result.alreadySubmitted === false && !result.failoverCode && segForFail &&
+        !segForFail.awaitingClaim && !segForFail.videoPath && !stopping) {
+      const field = pageFailure ? 'pageRetryCount' : 'audioRetryCount';
+      const limit = pageFailure ? this.maxTransientRetries : (requireZeroCredits && !this.projectService.getSettings().flowManualSubmit ? 1 : 0);
+      const detail = pageFailure ? result.error || '生成按钮未就绪，未点击' : 'Flow 返回音频生成失败，未生成可用视频';
+      const label = pageFailure ? '页面准备' : '音频生成';
+      let message = '';
+      let retry = false;
+      let count = 0;
+      const updated = await this.projectService.updateSegmentState(projectId, segmentId, current => {
+        if (current.videoPath || current.awaitingClaim || current.status === 'ready' ||
+            (current.assignedClientId && current.assignedClientId !== clientId)) return current;
+        count = current[field] ?? 0;
+        retry = count < limit && !params.signal?.aborted && !this.deps.isPipelineStopping();
+        if (retry) count++;
+        message = retry ? `${label}重试（${count}/${limit}）· ${detail}`
+          : limit === 0 ? `${detail}，请检查后手动重跑`
+          : `${detail}，${label}已重试 ${count} 次，已停止本段`;
+        return {
+          ...current, [field]: count, status: retry ? 'pending' : 'failed', progress: 0,
+          mediaId: null, sourceUrlKey: null, assignedClientId: null, assignedEmail: null,
+          assignedPlatform: null, assignedBrowserLabel: null,
+          ...(!retry && current.speechQaStatus === 'retrying' ? { speechQaStatus: 'failed' as const } : {}),
+          failoverNote: retry ? message : null, error: retry ? null : message, updatedAt: Date.now(),
+        };
+      }, { broadcastProject: true });
+      if (!message || !updated) return;
+      this.submittedOrphanBySegment.delete(segmentId);
+      this.submissionTelemetryBySegment.delete(segmentId);
+      await this.persistence.appendLog(retry ? 'warn' : 'error', 'pipeline',
+        `片段 #${segForFail.segmentIndex + 1} ${message}`,
+        { projectId, segmentId, clientId, errorCode: result.errorCode, [field]: count,
+          generationRetryCount: segForFail.retryCount, retry, detail: result.error })
+        .catch(() => undefined);
       return;
     }
 
@@ -3474,17 +3481,19 @@ export class SegmentExecutionCoordinator {
             await this.handleSegmentFailure({ ...params, abortedByStop: true });
             return;
           }
-          if (checked?.errorCode === 'VERIFICATION_REQUIRED' || checked?.errorCode === 'LOGIN_REQUIRED') {
+          if (checked?.errorCode === 'VERIFICATION_REQUIRED' || checked?.errorCode === 'LOGIN_REQUIRED' ||
+              checked?.errorCode === 'ACCESS_DENIED') {
             await this.handleSegmentFailure({
               ...params,
               result: {
                 ...result, errorCode: checked.errorCode, error: checked.message ?? checked.errorCode,
-                failoverCode: checked.errorCode === 'VERIFICATION_REQUIRED' ? 'unusual_activity' : 'auth_expired',
+                failoverCode: checked.errorCode === 'VERIFICATION_REQUIRED' ? 'unusual_activity'
+                  : checked.errorCode === 'ACCESS_DENIED' ? 'access_denied' : 'auth_expired',
               },
             });
             return;
           }
-          await this.claimBrowserClipsForProject(projectId, {
+          const rescan = await this.claimBrowserClipsForProject(projectId, {
             clientIds: [clientId],
             segmentIds: [segmentId],
             silent: true,
@@ -3494,6 +3503,10 @@ export class SegmentExecutionCoordinator {
             ?.segments.find((s) => s.id === segmentId);
           if (healedSeg?.status === 'ready' || healedSeg?.videoPath ||
               (healedSeg?.status === 'pending' && healedSeg.speechQaStatus === 'retrying')) {
+            return;
+          }
+          if (rescan?.inProgressCount) {
+            await this.handleSegmentFailure({ ...params, result: { ...result, alreadySubmitted: true } });
             return;
           }
         }

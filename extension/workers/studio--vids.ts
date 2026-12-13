@@ -4,6 +4,10 @@
  * CRITICAL: ZERO `window.fetch` override & ZERO page MAIN-world / Object.prototype mutation.
  */
 import {
+  ACCESS_DENIED_RE, AUTH_ERROR_RE, GATE_ERROR_RE, VIDS_DAILY_LIMIT_RE, VIDS_ALERT_ERROR_RE, VIDS_GENERATION_ID_RE,
+  VIDS_GENERAL_LIMIT_RE, VIDS_HOURLY_LIMIT_RE, generationLimitKind,
+} from '../../src/shared/browser-prompts.js';
+import {
   closestSelSafe,
   hasClassSafe,
   isDisabledButton,
@@ -28,6 +32,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     | 'vids_quota_exceeded'
     | 'rate_limited'
     | 'auth_expired'
+    | 'access_denied'
     | 'policy_violation'
     | 'server_error'
     | 'unusual_activity';
@@ -36,6 +41,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     | 'QUOTA_FULL'
     | 'RATE_LIMITED'
     | 'LOGIN_REQUIRED'
+    | 'ACCESS_DENIED'
     | 'VERIFICATION_REQUIRED'
     | 'POLICY_VIOLATION'
     | 'SERVER_ERROR'
@@ -59,12 +65,6 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     'button.collapsiblePromptBoxTabButton[role="tab"], button.collapsiblePromptBoxTabButton';
   const PROMO_OR_STOCK_VIDEO_RE =
     /(?:gstatic\.com\/.*\/(?:likeness|promo|onboarding|template|inspiration)|inspirationgallery|flow_alert_sphere)/i;
-  const EXPLICIT_BODY_QUOTA_RE =
-    /(?:quota\s+(?:exceeded|reached|exhausted)|(?:daily|monthly|weekly)\s+(?:limit|quota)|hourly\s+limit|generation\s+limit|reached\s+(?:the|your).*(?:daily|monthly|weekly|generation|video)?\s*limit|try\s+again\s+tomorrow|已达今日上限|已達今日上限|已达本月上限|已達本月上限|已达本周上限|已達本週上限|生成次数已用完|生成次數已用完|今日生成已满|今日生成已滿|本月配额|本月配額|配额已满|配額已滿|配额已用尽|配額已用盡)/i;
-  const DAILY_QUOTA_RE =
-    /(?:(?:daily|monthly|weekly)\s+(?:limit|quota)|reached\s+(?:the|your).*(?:daily|monthly|weekly|generation|video)?\s*limit|try\s+again\s+tomorrow|已达今日上限|已達今日上限|今日生成已满|今日生成已滿|已达每日上限|已達每日上限|已达本月上限|已達本月上限|今日配额|今日配額|本月配额|本月配額)/i;
-  const HOURLY_OR_GENERAL_QUOTA_RE =
-    /(?:hourly\s+limit|(?:monthly|weekly)\s+(?:limit|quota)|quota\s+(?:exceeded|reached|exhausted|limit)|limit\s+reached|generation\s+limit|video\s+limit|try\s+again\s+in\s+\d+|resource_exhausted|达到.*上限|達到.*上限|配额.*用尽|配額.*用盡|配额已满|配額已滿|生成次数.*上限|生成次數已達上限|次數已達上限|配额|配額|限额|限額)/i;
 
   function isHiddenVidsContainer(node: Element | null | undefined): boolean {
     if (!node) return true;
@@ -110,11 +110,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     const statusMatch = clean.match(/\b(401|403|429|50[0234]|5\d{2})\b/);
     const parsedStatus = statusMatch?.[1] ? Number.parseInt(statusMatch[1], 10) : undefined;
 
-    if (
-      /verify\s+you\s+are\s+human|confirm\s+you(?:'|’)re\s+not\s+a\s+robot|unusual\s+(?:traffic|activity)|suspicious\s+activity|异常活动|異常活動|不尋常的活動|人机验证|人機驗證|安全验证|安全驗證/i.test(
-        clean,
-      )
-    ) {
+    if (GATE_ERROR_RE.test(clean)) {
       return {
         errorCode: 'VERIFICATION_REQUIRED',
         failoverCode: 'unusual_activity',
@@ -124,9 +120,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     }
 
     if (
-      /\b401\b|unauthorized|unauthenticated|sign\s+in\s+again|session\s+expired|not\s+signed\s+in|authentication\s+required|accounts\.google\.com|登录已过期|登入已過期|请重新登录|請重新登入|未登录|未登入/i.test(
-        clean,
-      )
+      AUTH_ERROR_RE.test(clean) || /\b401\b|unauthorized|unauthenticated|accounts\.google\.com|未登录|未登入/i.test(clean)
     ) {
       return {
         errorCode: 'LOGIN_REQUIRED',
@@ -136,7 +130,11 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       };
     }
 
-    if (DAILY_QUOTA_RE.test(clean)) {
+    if (ACCESS_DENIED_RE.test(clean)) {
+      return { errorCode: 'ACCESS_DENIED', failoverCode: 'access_denied', httpStatus: parsedStatus ?? 403, message: clean };
+    }
+    const limitKind = generationLimitKind(clean);
+    if (limitKind === 'daily') {
       return {
         errorCode: 'QUOTA_FULL',
         failoverCode: 'vids_quota_exceeded',
@@ -146,7 +144,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       };
     }
 
-    if (HOURLY_OR_GENERAL_QUOTA_RE.test(clean)) {
+    if (limitKind === 'hourly') {
       return {
         errorCode: 'QUOTA_FULL',
         failoverCode: 'vids_quota_exceeded',
@@ -156,11 +154,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       };
     }
 
-    if (
-      /\b429\b|too\s+many\s+(?:videos|requests|generations)|rate\s*limit|請求過於頻繁|请求过于频繁/i.test(
-        clean,
-      )
-    ) {
+    if (limitKind === 'rate_limit') {
       return {
         errorCode: 'RATE_LIMITED',
         failoverCode: 'rate_limited',
@@ -184,9 +178,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     }
 
     if (
-      /\b403\b|permission\s+denied|forbidden|access\s+denied|無權限|无权限|權限不足|权限不足/i.test(
-        clean,
-      )
+      /\b403\b/.test(clean)
     ) {
       return {
         errorCode: 'LOGIN_REQUIRED',
@@ -225,9 +217,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     ) {
       return false;
     }
-    return /(?:\b(?:401|403|429|50[0234]|5\d{2})\b|quota|(?:daily|monthly|weekly)\s+(?:limit|quota)|hourly\s+limit|limit\s+reached|reached\s+(?:the|your).*limit|generation\s+limit|rate\s*limit|too\s+many\s+(?:videos|requests|generations)|resource_exhausted|unauthorized|unauthenticated|sign\s+in\s+again|session\s+expired|not\s+signed\s+in|permission\s+denied|forbidden|policy\s+violation|violat(?:es|ed)|unsafe\s+content|prohibited|cannot\s+generate|failed\s+to\s+generate|generation\s+failed|unable\s+to\s+generate|something\s+went\s+wrong|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|temporarily\s+unavailable|try\s+again\s+(?:tomorrow|later)|verify\s+you\s+are\s+human|unusual\s+(?:traffic|activity)|异常活动|異常活動|已达今日上限|已達今日上限|已达每日上限|已達每日上限|已达本月上限|已達本月上限|本月配额|本月配額|生成次数|生成次數|配额|配額|限额|限額|违反|違反|登录已过期|登入已過期|無權限|无权限|無法生成|无法生成|生成失敗|生成失败|伺服器錯誤|服务器错误)/i.test(
-      clean,
-    );
+    return VIDS_ALERT_ERROR_RE.test(clean);
   }
 
   function collectVidsFailedCardTexts(): string[] {
@@ -280,9 +270,11 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     if (bodyText) candidates.push(bodyText);
 
     for (const text of candidates) {
-      const match = text.match(EXPLICIT_BODY_QUOTA_RE);
+      const match = text.match(VIDS_DAILY_LIMIT_RE) ?? text.match(VIDS_HOURLY_LIMIT_RE) ??
+        text.match(VIDS_GENERAL_LIMIT_RE);
       if (match?.[0]) {
-        return match[0].replace(/\s+/g, ' ').trim();
+        const reset = text.match(/\bwait until\s+([A-Za-z0-9 ,:.]{2,56}?)\s+for limits to reset/i)?.[1];
+        return match[0].replace(/\s+/g, ' ').trim() + (reset ? ' · Wait until ' + reset + ' for limits to reset' : '');
       }
     }
     return null;
@@ -295,11 +287,18 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       loginMessage: 'Google 账号未登录，请先在浏览器窗口完成登录',
     });
 
+    for (const dialog of queryAllSafe(document, '[role="dialog"], [role="alertdialog"], .docs-gm-dialog')) {
+      if (isHiddenVidsContainer(dialog) || dialog.id === 'insertabletemplates-dialog-notforstyling') continue;
+      const text = String(dialog.textContent || '').trim();
+      if (text.length > 1500) continue;
+      if (ACCESS_DENIED_RE.test(text)) throw makeCodedError('ACCESS_DENIED', '当前账号缺少 Vids 使用权限');
+      if (generationLimitKind(text)) return text;
+    }
     const visibleAlerts = collectVidsAlertBannerTexts();
     for (const txt of visibleAlerts) {
       if (!isActionableVidsErrorText(txt)) continue;
       const classified = classifyVidsUiErrorText(txt);
-      if (classified.errorCode === 'QUOTA_FULL') {
+      if (classified.errorCode === 'QUOTA_FULL' || classified.errorCode === 'RATE_LIMITED') {
         return classified.message;
       }
     }
@@ -335,16 +334,21 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     return added;
   }
 
+  function generationId(el: Element | null): string {
+    const value = String(el?.getAttribute?.('data-generation-id') || '').trim();
+    return el?.tagName !== 'BUTTON' && VIDS_GENERATION_ID_RE.test(value) ? value : '';
+  }
+
   function snapshotVidsBaseline(): {
     genIds: string[];
     videoSrcs: string[];
     failedCount: number;
+    generatingCount: number;
     failedTexts: string[];
     alertTexts: string[];
   } {
     const genIds = queryAllSafe(document, '[data-generation-id]')
-      .filter((el) => isVisibleCardOrMock(el))
-      .map((el) => el.getAttribute?.('data-generation-id') || '')
+      .map(generationId)
       .filter(Boolean);
     const videoSrcs = queryAllSafe(document, 'video')
       .map((v) => (v as HTMLVideoElement).currentSrc || v.getAttribute?.('src') || '')
@@ -352,6 +356,8 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     const failedTexts = collectVidsFailedCardTexts();
     const alertTexts = collectVidsAlertBannerTexts();
     return {
+      generatingCount: queryAllSafe(document, '.appsDocsAiGenerativeaiVideoUiSidebarWizGeneratingvideogenerationthumbnailContainer')
+        .filter(isVisibleCardOrMock).length,
       genIds,
       videoSrcs,
       failedCount: failedTexts.length,
@@ -380,9 +386,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     if (
       /\/sorry\/index|\/checkpoint|\/challenge\//i.test(href) ||
       hasActiveCaptchaChallengeFrame() ||
-      /verify\s+you\s+are\s+human|unusual\s+(?:traffic|activity)|suspicious\s+activity|异常活动|異常活動|人机验证|人機驗證/i.test(
-        `${title}\n${bodyText}`,
-      )
+      GATE_ERROR_RE.test(title + '\n' + bodyText)
     ) {
       return {
         hasError: true,
@@ -394,8 +398,8 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     }
 
     if (
-      href.includes('accounts.google.com') &&
-      /(?:signin|servicelogin|interactivelogin|chooser|accountchooser)/i.test(href)
+      AUTH_ERROR_RE.test(title) || (href.includes('accounts.google.com') &&
+      /(?:signin|servicelogin|interactivelogin|chooser|accountchooser)/i.test(href))
     ) {
       return {
         hasError: true,
@@ -527,6 +531,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
   }
 
   function pollVidsGenerationStatus(params?: {
+    acceptedGenerationId?: string | null;
     baselineGenIds?: string[];
     baselineVideoSrcs?: string[];
     baselineFailedCount?: number;
@@ -569,16 +574,24 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       document,
       '.appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnailWithPromptContainer[data-generation-id], [data-generation-id]',
     );
+    const expectedId = params?.acceptedGenerationId;
+    const freshIds = new Set(successCards.filter(isVisibleCardOrMock)
+      .map(generationId).filter(id => id && !baseGenIds.has(id)));
+    if (!expectedId && freshIds.size > 1) {
+      return { state: 'error', ready: false, failed: true, errorText: '多个新结果，归属不确定，等待认领',
+        mediaId: null, url: null };
+    }
     let hasNewPendingCard = false;
     for (const card of successCards) {
       if (!isVisibleCardOrMock(card)) continue;
-      const gid = card.getAttribute?.('data-generation-id') || '';
+      const gid = generationId(card);
+      if (expectedId && gid !== expectedId) continue;
       const vid = card.querySelector?.('video') as HTMLVideoElement | null;
       const src = vid ? vid.currentSrc || vid.getAttribute?.('src') || '' : '';
       if (
         src.startsWith('https://') &&
         !isPromoOrStockVideoSrc(src) &&
-        ((gid && !baseGenIds.has(gid)) || !baseSrcs.has(src))
+        gid && !baseGenIds.has(gid) && !baseSrcs.has(src)
       ) {
         return {
           state: 'ready',
@@ -604,7 +617,8 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
         const src = (v as HTMLVideoElement).currentSrc || v.getAttribute?.('src') || '';
         if (src.startsWith('https://') && !isPromoOrStockVideoSrc(src) && !baseSrcs.has(src)) {
           const parentWithGid = closestSelSafe(v, '[data-generation-id]');
-          const gid = parentWithGid?.getAttribute?.('data-generation-id') || null;
+          const gid = generationId(parentWithGid);
+          if (expectedId || !gid || baseGenIds.has(gid)) continue;
           return {
             state: 'ready',
             ready: true,
@@ -681,7 +695,8 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
     );
     for (const card of genCards) {
       if (!isVisibleCardOrMock(card)) continue;
-      const gid = (card.getAttribute?.('data-generation-id') || '').trim() || null;
+      const gid = generationId(card) || null;
+      if (card.tagName === 'BUTTON') continue;
       if (gid) {
         if (seenGenIds.has(gid)) continue;
         seenGenIds.add(gid);
@@ -749,7 +764,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
       '.appsDocsAiGenerativeaiVideoUiSidebarWizGeneratingvideogenerationthumbnailContainer',
     ).filter((el) => isVisibleCardOrMock(el));
     for (const genNode of generatingNodes) {
-      const gid = (genNode.getAttribute?.('data-generation-id') || '').trim() || null;
+      const gid = generationId(genNode) || null;
       if (gid && seenGenIds.has(gid)) continue;
       pushCard({
         generationId: gid,
@@ -948,7 +963,7 @@ import { dismissBenignDialogs } from './shared/dialog-dismiss.js';
   };
   const registry = (root.__FVS_WORKERS__ = root.__FVS_WORKERS__ || {});
   registry[WORKER_KEY] = {
-    version: '1.2.8',
+    version: '1.2.10',
     async call(method: string, params?: unknown) {
       const rawParams =
         params !== null && typeof params === 'object' && !Array.isArray(params)

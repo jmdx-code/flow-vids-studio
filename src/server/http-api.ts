@@ -777,16 +777,6 @@ export class StudioHttpApiServer {
       return;
     }
 
-    const segmentApproveMatch =
-      /^\/api\/projects\/([^/]+)\/segments\/([^/]+)\/approve$/.exec(pathname);
-    if (method === 'POST' && segmentApproveMatch) {
-      const projectId = decodeSegment(segmentApproveMatch[1]);
-      const segmentId = decodeSegment(segmentApproveMatch[2]);
-      const updated = await this.orchestrator.approveSegment(projectId, segmentId);
-      writeJson(res, 200, updated, corsHeaders);
-      return;
-    }
-
     const segmentPatchMatch = /^\/api\/projects\/([^/]+)\/segments\/([^/]+)$/.exec(pathname);
     if (method === 'PATCH' && segmentPatchMatch) {
       const projectId = decodeSegment(segmentPatchMatch[1]);

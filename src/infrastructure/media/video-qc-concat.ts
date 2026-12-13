@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { AspectRatio } from '../../shared/platform-models.js';
 import type { ConcatModeUsed, ConcatStrategy } from '../../shared/types.js';
 import { resolveFfmpegPath, resolveFfprobePath } from '../subtitle/ffmpeg-audio.js';
 import { cleanupTempDir, MIN_VALID_CLIP_BYTES, verifyClipFile } from './clip-relocator.js';
@@ -74,6 +75,7 @@ export interface ConcatVideoOptions {
   strategy?: ConcatStrategy;
   targetWidth?: number;
   targetHeight?: number;
+  targetAspectRatio?: AspectRatio;
   targetFps?: number;
   ffmpegPath?: string;
   ffprobePath?: string;
@@ -698,10 +700,23 @@ export function buildReencodeFilterComplex(
     const videoTrimPrefix = hasTrim
       ? `trim=start=${startSecStr}:end=${endSecStr},setpts=PTS-STARTPTS,`
       : '';
-    filterLines.push(
-      `[${i}:v:0]${videoTrimPrefix}scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,` +
-        `pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS[v${i}]`,
-    );
+    const source = `[${i}:v:0]${videoTrimPrefix}`;
+    const finish = `setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS[v${i}]`;
+    if ((probe.width > probe.height) !== (evenW > evenH)) {
+      // Preserve the whole foreground. Crop only the blurred background layer.
+      filterLines.push(
+        `${source}split=2[back${i}][front${i}]`,
+        `[back${i}]scale=${evenW}:${evenH}:force_original_aspect_ratio=increase,crop=${evenW}:${evenH},` +
+          `setsar=1,gblur=sigma=32,lutyuv=y=val*0.74[bg${i}]`,
+        `[front${i}]scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg${i}]`,
+        `[bg${i}][fg${i}]overlay=(W-w)/2:(H-h)/2:shortest=1,${finish}`,
+      );
+    } else {
+      filterLines.push(
+        `${source}scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,` +
+          `pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2,${finish}`,
+      );
+    }
 
     if (probe.hasAudio) {
       const audioTrimPrefix = hasTrim
@@ -741,11 +756,6 @@ async function safePublishTempFile(tmpPath: string, outputPath: string): Promise
       if ((code === 'EBUSY' || code === 'EPERM') && attempt < 2) {
         await new Promise((r) => setTimeout(r, 150));
         continue;
-      }
-      if (code === 'EBUSY' || code === 'EPERM' || code === 'EXDEV') {
-        await copyFile(tmpPath, outputPath);
-        await rm(tmpPath, { force: true }).catch(() => undefined);
-        return;
       }
       throw err;
     }
@@ -943,8 +953,15 @@ export async function concatVideoClips(options: ConcatVideoOptions): Promise<Con
     let videoEncoderUsed: string | null = null;
     let succeeded = false;
 
-    // Mode A: Lossless Copy ONLY when no segment has head/tail trims active
-    if (!hasActiveTrim && strategy === 'smart_dual' && canUseLosslessConcat(probes)) {
+    const portrait = options.targetAspectRatio === '9:16';
+    const longSide = Math.max(firstProbe.width, firstProbe.height);
+    const shortSide = Math.max(2, Math.round(longSide * 9 / 32) * 2);
+    const targetW = options.targetWidth ?? (options.targetAspectRatio
+      ? (portrait ? shortSide : longSide) : firstProbe.width);
+    const targetH = options.targetHeight ?? (options.targetAspectRatio
+      ? (portrait ? longSide : shortSide) : firstProbe.height);
+    const needsResize = targetW !== firstProbe.width || targetH !== firstProbe.height;
+    if (!needsResize && !hasActiveTrim && strategy === 'smart_dual' && canUseLosslessConcat(probes)) {
       options.onProgress?.({
         phase: 'concat_copy',
         message: 'Running lossless stream-copy concatenation',
@@ -1013,8 +1030,6 @@ export async function concatVideoClips(options: ConcatVideoOptions): Promise<Con
           : 'Running standardized re-encode concatenation',
       });
 
-      const targetW = options.targetWidth ?? firstProbe.width;
-      const targetH = options.targetHeight ?? firstProbe.height;
       const targetFps = options.targetFps ?? 30;
       const filterGraph = buildReencodeFilterComplex(
         probes,
@@ -1094,17 +1109,18 @@ export async function concatVideoClips(options: ConcatVideoOptions): Promise<Con
       }
     }
 
-    // Atomically publish temp file -> final outputPath
+    // Validate the staged output before replacing any existing final video.
     options.onProgress?.({
       phase: 'verifying',
-      message: 'Publishing and verifying concatenated video',
+      message: 'Verifying concatenated video',
     });
-    await safePublishTempFile(tmpOutputPath, options.outputPath);
-
-    const finalProbe = await probeVideoClip(options.outputPath, options.ffprobePath, {
+    const finalProbe = await probeVideoClip(tmpOutputPath, options.ffprobePath, {
       ffmpegPath: options.ffmpegPath,
       signal: options.signal,
     });
+    if (!finalProbe.hasVideo || !(finalProbe.durationMs > 0 && finalProbe.width > 0 && finalProbe.height > 0)) {
+      throw new Error('合并结果缺少有效画面或时长，已保留原成片');
+    }
 
     const anchors: ClipAnchor[] = [];
     let cursorMs = 0;
@@ -1124,6 +1140,10 @@ export async function concatVideoClips(options: ConcatVideoOptions): Promise<Con
       });
       cursorMs = endMs;
     }
+
+    options.signal?.throwIfAborted();
+    await safePublishTempFile(tmpOutputPath, options.outputPath);
+    finalProbe.filePath = options.outputPath;
 
     return {
       outputPath: options.outputPath,

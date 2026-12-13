@@ -537,7 +537,7 @@ describe('Worker Gate Detection & TreeWalker Safety', () => {
       getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
     });
 
-    expect(worker.version).toBe('1.3.14');
+    expect(worker.version).toBe('1.3.18');
     const ping = (await worker.call('__ping__')) as { url: string };
     expect(ping.url).toBe('https://flow.google.com/project/1');
     expect(treeWalkerCalls).toBeGreaterThanOrEqual(1);
@@ -820,6 +820,61 @@ describe('Worker Gate Detection & TreeWalker Safety', () => {
     };
     return node;
   }
+
+  it.each([
+    ['請重新登入', '確認', 'LOGIN_REQUIRED', 'LOGIN_REQUIRED', 'auth'],
+    ['请完成人机验证', '确定', 'VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED', 'verification'],
+    ['Delete this project permanently?', 'OK', 'skip', 'skip', 'skip'],
+    ['Purchase more credits?', 'Continue', 'skip', 'skip', 'skip'],
+    ['Apply changes?', 'Confirm', 'skip', 'skip', 'skip'],
+    ['Daily limit: 3 videos', 'Close', 'dismiss', 'skip', 'dismiss'],
+    ['現在最多可在佇列中排入 3 部短片', '關閉', 'dismiss', 'skip', 'dismiss'],
+    ['插入影片即可儲存，未插入的影片會遭到捨棄', '關閉', 'dismiss', 'skip', 'dismiss'],
+    ['Your video queue is full.', 'OK', 'RATE_LIMITED', 'rate_limit', 'limit'],
+    ['You reached your hourly limit.', 'OK', 'RATE_LIMITED', 'hourly', 'limit'],
+    ['已達每日上限', '確定', 'RATE_LIMITED', 'daily', 'limit'],
+    ['Too many requests. Try again in 5 minutes', 'OK', 'RATE_LIMITED', 'rate_limit', 'limit'],
+    ['You do not have permission to use this feature', 'OK', 'ACCESS_DENIED', 'ACCESS_DENIED', 'access'],
+  ])('handles visible dialogs consistently without unintended clicks — %s', async (msg, label, flow, vids, cdp) => {
+    const { buildDismissPopupsScript } = await import('../../src/infrastructure/automation/popup-dismiss.js');
+    for (const route of ['flow', 'vids', 'cdp']) {
+      let clicked = false;
+      const button = makeDomNode({ tagName: 'BUTTON', textContent: label, onClick: () => { clicked = true; } });
+      button.cloneNode = () => makeDomNode({ tagName: 'BUTTON', textContent: label });
+      const dialog = makeDomNode({ role: 'dialog', textContent: msg + ' ' + label });
+      dialog.querySelectorAll = (sel: string) => sel.includes('button') ? [button] : [];
+      const globals = {
+        location: new URL(route === 'flow' ? 'https://labs.google/fx/tools/flow/project/test' : 'https://docs.google.com/videos/d/test/edit'),
+        document: {
+          title: 'Google', body: { innerText: msg, childNodes: [] },
+          querySelectorAll: (sel: string) => !clicked && sel.includes('[role="dialog"]') ? [dialog] : [],
+          querySelector: () => null, dispatchEvent: () => true,
+        },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+      let status: string | undefined;
+      if (route === 'cdp') {
+        const context = { ...globals, setTimeout, clearTimeout, URL, window: globals };
+        status = (await vm.runInNewContext(buildDismissPopupsScript({ platform: 'vids' }), context)).gateDetected;
+      } else {
+        const worker = await compileAndRunWorker('extension/workers/studio--' + route + '.ts', globals);
+        if (route === 'flow' && flow === 'RATE_LIMITED') {
+          const { mapTabWorkerError } = await import('../../src/infrastructure/bridge/tab-worker-cluster.js');
+          await expect(worker.call('pollGenerationStatus', {})).resolves.toMatchObject({
+            state: 'error', failoverCode: 'rate_limited', errorCode: 'RATE_LIMITED',
+          });
+          const err = Object.assign(new Error(msg), { code: flow });
+          expect(mapTabWorkerError(err, 'BUSINESS_ERROR', { clientId: 'test' }).code).toBe(flow);
+        }
+        const result = await worker.call(route === 'flow' ? 'dismissPopups' : 'checkVidsErrorState')
+          .catch((e) => { if (!e.code) throw e; return { errorCode: e.code }; }) as { quotaKind?: string; errorCode?: string };
+        status = result.quotaKind || result.errorCode;
+      }
+      const expected = route === 'flow' ? flow : route === 'vids' ? vids : cdp;
+      expect(clicked, route).toBe(expected === 'dismiss');
+      expect(status || (clicked ? 'dismiss' : 'skip'), route).toBe(expected);
+    }
+  });
 
   it('studio--flow v1.3.3 dismisses zh-TW changelog, 2-step onboarding privacy scroll, upload consent, G1 promo/upsell, cookie/announcement banners, and guards blocked/verification gates', async () => {
 

@@ -850,6 +850,7 @@ describe('Orchestrator, HTTP/SSE API & Multi-Browser Pipeline Integration', () =
     expect(finished.segments[0]!.status).toBe('ready');
     expect(finished.segments[0]!.assignedClientId).toBe('vids-worker-2');
     expect(finished.segments[0]!.failoverNote).toContain('vids_quota_exceeded');
+    expect(finished.segments[0]!.failoverNote).toContain('已由其他浏览器接管');
 
     const browsers = (await apiFetch<BrowserWorkerState[]>('/api/browsers')).data;
     const worker1 = browsers.find((b) => b.clientId === 'vids-worker-1')!;
@@ -2492,9 +2493,6 @@ describe('Orchestrator, HTTP/SSE API & Multi-Browser Pipeline Integration', () =
       });
       await svc.initialize();
       const recovered = svc.getProject('stuck-polling-proj')!;
-      expect(recovered.status).toBe('partial_failed');
-      expect(recovered.segments[0]?.status).toBe('pending');
-      expect(recovered.segments[0]?.assignedClientId).toBeNull();
 
       const subSvc = new SubtitleStudioService({
         persistence: p,
@@ -2544,7 +2542,16 @@ describe('Orchestrator, HTTP/SSE API & Multi-Browser Pipeline Integration', () =
         email: 'timeout@example.com',
       });
       try {
+        // Restart must not blindly submit the previous render again, even without its media ID.
+        expect(recovered.status).toBe('failed');
+        expect(recovered.segments[0]).toMatchObject({ status: 'needs_check', awaitingClaim: true });
+        expect(recovered.segments[1]?.status).toBe('failed');
+        expect(recovered.segments[1]?.error).toBe('earlier err');
         await orch.start(['stuck-polling-proj']);
+        await waitForCondition(() => !orch.getPipelineStatus().running);
+        expect(calls).toBe(0);
+        expect(svc.getProject(recovered.id)?.segments[0]?.awaitingClaim).toBe(true);
+        await orch.rerunSegment(recovered.id, recovered.segments[0]!.id, { startImmediately: true });
         for (let i = 0; i < 100; i++) {
           if (svc.getProject('stuck-polling-proj')?.segments[0]?.status === 'needs_check') {
             break;

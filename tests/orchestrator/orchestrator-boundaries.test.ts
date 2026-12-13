@@ -332,15 +332,15 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     const client: ConnectedBridgeClient = {
       clientId: 'client-1',
       email: 'user@example.com',
-      pageMode: 'flow',
-      pageUrl: 'https://labs.google/fx/tools/flow/project/p1',
+      pageMode: 'vids',
+      pageUrl: 'https://docs.google.com/videos/d/p1/edit',
       tabId: 101,
-      capabilities: ['tab-workers'],
+      capabilities: ['tab-workers-v1'],
       extensionId: 'ext-1',
       extensionVersion: '1.2.9',
       buildHash: 'hash1',
       connectedAt: 100,
-      lastHeartbeatAt: 100,
+      lastHeartbeatAt: Date.now(),
     } as ConnectedBridgeClient;
     const wsGateway = createStubWsGateway([client]);
     const serviceRegistry = createStubServiceRegistry();
@@ -409,6 +409,9 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     pool.handleClientConnected(client);
     expect(pool.getBrowsers()).toHaveLength(1);
     expect(pool.getWorker('client-1')?.browserProfileName).toBe('8');
+    await pool.probeWorkerAccount('client-1', true);
+    expect(serviceRegistry.refreshFlowCredits).toHaveBeenCalledWith('client-1');
+    expect(pool.isClientProbing('client-1')).toBe(false);
 
     pool.ledger.setCooldown('user@example.com', 60_000, 'rate_limited');
     const cleared = await pool.clearBrowserCooldown('client-1');
@@ -526,6 +529,8 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
       probeWorkerAccount: vi.fn(async () => null),
     });
 
+    // Drive ticks explicitly so a queued microtask cannot race a manual tick during async cleanup.
+    const heldTick = vi.spyOn(scheduler, 'triggerScheduleTick').mockImplementation(() => {});
     // 1. Single-segment rerun precision: only seg-1 enters queuedSegmentIds, not sibling seg-2
     const rerunRes = await scheduler.rerunSegment('proj-ultra', 'seg-1', {
       startImmediately: true,
@@ -552,6 +557,14 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     });
     await projectService.updateSegmentState(ultraProj.id, seg2.id, seg => ({ ...seg, speechQaStatus: 'retrying' }));
     await scheduler.start([ultraProj.id]);
+    const vidsProject = makeProject({
+      id: 'proj-vids', platform: 'vids', modelId: 'vids_default',
+      segments: [makeSegment({ id: 'vids-1', status: 'pending' })],
+    });
+    await projectService.saveProject(vidsProject);
+    const appended = await scheduler.start([vidsProject.id]);
+    expect(appended.activeProjectIds).toEqual([ultraProj.id, vidsProject.id]);
+    expect(appended.queuedSegmentIds).toEqual([seg2.id, 'vids-1']);
     scheduler.pauseForVerification();
     expect(scheduler.getPipelineStatus().queuedSegmentIds).toEqual([]);
     expect(ctrl.signal.aborted).toBe(false);
@@ -563,7 +576,58 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     expect(paused.segments[1]?.status).toBe('needs_check');
     expect(paused.segments[1]?.error).toContain('安全验证');
     expect(paused.segments[1]?.error).not.toContain('积分');
+    expect(projectService.getProject(vidsProject.id)?.status).not.toBe('running');
     expect(launchSegmentTask).not.toHaveBeenCalled();
+
+    // An appended project cannot implicitly expand a single-segment rerun.
+    await projectService.updateSegmentState(ultraProj.id, seg2.id, seg => ({ ...seg, status: 'pending' }));
+    await scheduler.rerunSegment(ultraProj.id, seg1.id);
+    const mixed = await scheduler.start([vidsProject.id]);
+    expect(mixed.queuedSegmentIds).toEqual([seg1.id, 'vids-1']);
+    expect((await scheduler.start(['not-found'])).queuedSegmentIds).toEqual(mixed.queuedSegmentIds);
+    await scheduler.stop();
+    // A first render can finish before reporting submission or passing QA.
+    // Release its gate on unregister so the next sibling can take over.
+    const cleared = vi.spyOn(scheduler, 'clearCanaryForSegment');
+    scheduler.registerActiveCanary(ultraProj.id, seg1.id, ['proj:' + ultraProj.id]);
+    scheduler.registerInFlightTask({
+      projectId: ultraProj.id, segmentId: seg1.id, clientId: 'c1', email: 'ultra@example.com',
+      promise: Promise.resolve(), abortController: new AbortController(),
+    });
+    scheduler.unregisterInFlightTask(seg1.id, 'c1');
+    expect(cleared).toHaveBeenCalledWith(seg1.id);
+    cleared.mockRestore();
+    // A service that never finishes starting cannot block the queue forever.
+    proWorker.services.flow.status = 'starting';
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      await scheduler.start([ultraProj.id]);
+      await scheduler.runScheduleTick();
+      expect(scheduler.isRunning()).toBe(true);
+      clock.mockReturnValue(now + 76_000);
+      proWorker.lastHeartbeatAt = now + 76_000;
+      await scheduler.runScheduleTick();
+      expect(scheduler.isRunning()).toBe(false);
+      expect(scheduler.getPipelineStatus().queuedSegmentIds).toEqual([]);
+      expect(projectService.getProject(ultraProj.id)?.status).not.toBe('running');
+      expect(notices.at(-1)?.message).toContain('75 秒');
+    } finally {
+      clock.mockRestore();
+    }
+    heldTick.mockRestore();
+    // Failures before watchdog startup and during a later scheduler tick both drain cleanly.
+    vi.mocked(projectService.saveProject).mockRejectedValueOnce(new Error('test write blocked'));
+    await expect(scheduler.start([ultraProj.id])).rejects.toThrow('test write blocked');
+    expect(scheduler.isRunning()).toBe(false);
+    expect(scheduler.getPipelineStatus().queuedSegmentIds).toEqual([]);
+    vi.spyOn(scheduler, 'runScheduleTick').mockRejectedValueOnce(new Error('test scheduler failure'));
+    await scheduler.start([ultraProj.id]);
+    await vi.waitFor(() => expect(scheduler.isRunning()).toBe(false));
+    expect(scheduler.getPipelineStatus().queuedSegmentIds).toEqual([]);
+    expect(projectService.getProject(ultraProj.id)?.status).not.toBe('running');
+    expect(notices.some(n => n.message.includes('test scheduler failure'))).toBe(true);
+
 
     // 5. Shutdown cleans up
     shutdownFlag = true;
@@ -622,6 +686,10 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
       { clientId: 'c1', email: 'a@example.com' } as ConnectedBridgeClient,
     ]);
 
+    const stuckDriver = vi.fn(async (input: { onProgress?: (event: { stage: 'ready'; progress: number }) => void }) => {
+      input.onProgress?.({ stage: 'ready', progress: 100 });
+      return new Promise<never>(() => {});
+    });
     const segExec = new SegmentExecutionCoordinator({
       pauseForVerification: () => undefined,
       projectService,
@@ -638,7 +706,7 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
       ledger,
       defaultOutputRootDir: tmpRoot,
       maxTransientRetries: 2,
-      getDriver: vi.fn(),
+      getDriver: platform => ({ platform, probeAccount: vi.fn(), generate: stuckDriver }),
       getWorker: () => worker,
       getAllWorkers: () => [worker],
       getBrowsers: () => [worker],
@@ -730,7 +798,49 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     expect(notices).toHaveLength(0);
     expect(ledger.getBalance('a@example.com')).toBe(0);
 
+    for (const alreadySubmitted of [false, true]) {
+      await segExec.handleSegmentFailure({
+        projectId: proj.id, segmentId: seg.id, email: worker.email!, clientId: worker.clientId,
+        result: { ok: false, email: worker.email!, creditsBefore: null, creditsAfter: null,
+          mediaId: alreadySubmitted ? 'existing-render' : null,
+          downloadUrl: null, downloadedFilePath: null, alreadySubmitted },
+        abortedByStop: true, cooldownMs: 60_000,
+      });
+      const stopped = projectService.getProject(proj.id)!.segments[0]!;
+      expect(stopped.status).toBe(alreadySubmitted ? 'needs_check' : 'pending');
+      expect(Boolean(stopped.awaitingClaim)).toBe(alreadySubmitted);
+      if (alreadySubmitted) expect(stopped.mediaId).toBe('existing-render');
+    }
+
+    // A stuck download must release the worker, with no false ready state or resubmission.
+    await projectService.saveProject({ ...proj, segments: [{ ...seg, status: 'pending' }] });
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const request = segExec.executeSegmentTask({
+        projectId: proj.id, segmentId: seg.id, clientId: worker.clientId, workerEmail: worker.email!,
+        tabId: 77, effectivePlatform: 'flow', effectiveModelId: 'omni_1_2_flash',
+        effectiveFallbackModelId: null, lockedModel: false, requireZeroCredits: false,
+        effectiveCost: 2, startAssetSha256: null, endAssetSha256: null, abortController: controller,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(stuckDriver).toHaveBeenCalledTimes(1);
+      expect(projectService.getProject(proj.id)?.segments[0]?.status).toBe('qc_checking');
+      await vi.advanceTimersByTimeAsync(12 * 60_000 + 3000);
+      await request;
+      expect(controller.signal.reason).toBe('generation_timeout');
+      expect(stuckDriver).toHaveBeenCalledTimes(1);
+      expect(projectService.getProject(proj.id)?.segments[0]).toMatchObject({
+        status: 'needs_check', awaitingClaim: true, videoPath: null,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(segExec.resolveProjectOutputDir(proj)).toBe(path.join(tmpRoot, 'Test Project'));
+    const other = makeProject({ id: 'proj-other', name: proj.name });
+    await projectService.saveProject(other);
+    expect(segExec.resolveProjectOutputDir(proj)).not.toEqual(segExec.resolveProjectOutputDir(other));
+    expect(segExec.resolveProjectOutputDir({ ...proj, outputDir: tmpRoot })).toBe(tmpRoot);
   });
 
   it('tests MediaBatchCoordinator in isolation (batch validation, finalize, SRT export, shutdown)', async () => {
@@ -798,6 +908,18 @@ describe('Orchestrator modularization boundaries & isolated coordinators', () =>
     await expect(mediaBatch.startBatchRun({ projectIds: ['nonexistent'] })).rejects.toMatchObject({
       code: 'NO_RUNNABLE_PROJECTS',
     });
+
+    // A persistence-visible processing stage must unwind for manual and batch callers too.
+    const videoPath = path.join(outDir, 'fixture.mp4');
+    fs.writeFileSync(videoPath, 'deliberately not an MP4');
+    await projectService.saveProject({ ...proj, status: 'ready',
+      segments: [makeSegment({ id: 's1', status: 'ready', videoPath })] });
+    await expect(mediaBatch.concatProject(proj.id)).rejects.toThrow();
+    expect(projectService.getProject(proj.id)?.status).toBe('failed');
+    expect(mediaBatch.getPostProcessingCount()).toBe(0);
+    const beforeFailure = projectService.getProject(proj.id)?.updatedAt;
+    await mediaBatch.maybeFinalizeProject(proj.id);
+    expect(projectService.getProject(proj.id)?.updatedAt).toBe(beforeFailure);
 
     await mediaBatch.shutdown();
     expect(mediaBatch.isBatchActive()).toBe(false);

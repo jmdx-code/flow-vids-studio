@@ -1226,6 +1226,15 @@ describe('Scheduler Pull Rules & Failure Classification', () => {
   it('classifies automation failures into account_cooldown, transient_retry, and terminal_segment_error', () => {
     // Account cooldown cases (return to pool + cooldown)
     const rate429 = classifyAutomationFailure('Too many requests', 429);
+    for (const error of ['is disabled', 'is disabled or missing', 'is hidden', 'not found']) {
+      expect(classifyAutomationFailure('Google Vids generate button ' + error)).toMatchObject({
+        category: 'transient_retry', punishAccount: false, reasonCode: 'vids_submit_not_ready',
+      });
+    }
+    for (const error of ['account_disabled', 'Your account has been disabled', 'user disabled',
+      'Google Vids generate button is disabled: unusual activity', 'VERIFICATION_REQUIRED']) {
+      expect(classifyAutomationFailure(error).reasonCode).toBe('account_restricted');
+    }
     expect(rate429.category).toBe('account_cooldown');
     expect(rate429.returnToPool).toBe(true);
     expect(rate429.punishAccount).toBe(true);

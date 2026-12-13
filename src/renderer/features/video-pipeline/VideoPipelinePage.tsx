@@ -62,7 +62,7 @@ const BATCH_STAGE_STEPS: ReadonlyArray<{
   label: string;
 }> = [
   { key: 'generating', label: '生成中' },
-  { key: 'qa_retrying', label: '语音质检/重跑' },
+  { key: 'qa_retrying', label: '语音核对与补跑' },
   { key: 'concatenating', label: '去静音拼接' },
   { key: 'subtitles', label: '对齐并导出字幕' },
 ];
@@ -835,9 +835,9 @@ export function VideoPipelinePage({
 
               {(batchSummary.totalQaRetries > 0 || batchSummary.totalQaFails > 0) && (
                 <span className="font-mono-tabular rounded border border-amber-200 bg-white/85 px-1.5 py-0.5 text-[11px] text-amber-800">
-                  质检重跑 {batchSummary.totalQaRetries}
+                  补跑记录 {batchSummary.totalQaRetries}
                   {batchSummary.totalQaFails > 0
-                    ? ` · 待核查 ${batchSummary.totalQaFails}`
+                    ? ` · 需关注 ${batchSummary.totalQaFails}`
                     : ''}
                 </span>
               )}
@@ -945,7 +945,7 @@ export function VideoPipelinePage({
                     )}
                     {outcome.qaFailedSegments > 0 && (
                       <span className="rounded bg-red-50 px-1 text-[10px] font-medium text-red-700">
-                        核查 {outcome.qaFailedSegments}
+                        需关注 {outcome.qaFailedSegments}
                       </span>
                     )}
                     {outcome.finalVideoPath && (
@@ -1063,7 +1063,6 @@ export function VideoPipelinePage({
                 onRerunSegment={(pid, segId) =>
                   store.rerunSegment(pid, segId, { startImmediately: true })
                 }
-                onApproveSegment={store.approveSegment}
                 onConcatProject={store.concatProject}
                 onPreviewFinalVideo={(pid) => setPreviewFinalProjectId(pid)}
                 onAlignProjectSubtitles={store.alignProjectSubtitles}
@@ -1208,7 +1207,6 @@ export function VideoPipelinePage({
                 onPatchSegment={store.patchSegment}
                 onApplySegmentPrompt={store.applySegmentPrompt}
                 onRerunSegment={store.rerunSegment}
-                onApproveSegment={store.approveSegment}
                 onAutoTrimSilence={(pid) =>
                   store.autoTrimProjectSilence(pid, { overwriteManual: false })
                 }

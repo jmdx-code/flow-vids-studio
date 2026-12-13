@@ -36,6 +36,7 @@ async function compileAndRunWorker(
     Math,
     Promise,
     Date,
+    AbortController,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -166,6 +167,7 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
 
     let errorTilesInDom: Array<ReturnType<typeof makeDomNode>> = [oldErrorTile];
     let alertsInDom: Array<ReturnType<typeof makeDomNode>> = [oldAlert];
+    let dialogs: Array<ReturnType<typeof makeDomNode>> = [];
 
     const fakeDocument = {
       title: 'Google Flow',
@@ -183,6 +185,7 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
         return null;
       },
       querySelectorAll: (sel: string) => {
+        if (sel.includes('[role="dialog"]')) return dialogs;
         if (sel === 'flow-error-tile') return errorTilesInDom;
         if (sel.includes('mat-snack-bar-container') || sel.includes('[role="alert"]')) {
           return alertsInDom;
@@ -199,6 +202,14 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
       },
       document: fakeDocument,
       getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    });
+    let samples = 0;
+    Object.assign(fakeDocument, {
+      elementFromPoint: () => {
+        // Flow appears ready, becomes covered again, then settles after a refresh.
+        samples++;
+        return samples === 1 || samples >= 5 ? submitBtnEl : null;
+      },
     });
 
     const submitRes = (await worker.call('fillPromptAndSubmit', {
@@ -217,6 +228,7 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
     expect(submitRes.baselineErrorTileCount).toBe(1);
     expect(submitRes.baselineErrorTexts).toEqual(['warning失敗 無法載入影片。 refresh']);
     expect(submitRes.baselineAlertTexts).toEqual(['Prompt saved']);
+    expect(samples).toBeGreaterThanOrEqual(7);
 
     // Old error tile shifting position (e.g. top 100 -> 300) must NOT trigger error
     oldErrorTile.getBoundingClientRect = () => ({ left: 20, top: 300, width: 320, height: 180 });
@@ -228,6 +240,28 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
       baselineAlertTexts: submitRes.baselineAlertTexts,
     })) as { state: string };
     expect(shiftedRes.state).toBe('waiting');
+
+    const unusual = 'warning失败 我们发现了一些异常活动。请注意，修改页面的浏览器扩展程序可能会导致问题。';
+    const refund = ' 我们将退还本次生成的费用。退款可能需要几分钟才会到账。点击 此处 可跟踪状态 refreshundodelete_forever';
+    const card = (id: string, text: string) => makeDomNode({
+      tagName: 'FLOW-ERROR-TILE', textContent: text, attrs: id ? { 'data-tile-id': id } : {},
+    });
+    const pollHistory = (ids: string[], texts: string[]) => worker.call('pollGenerationStatus', {
+      baselineTokens: [], baselineErrorTileCount: texts.length,
+      baselineErrorTexts: texts, baselineAlertTexts: ['Prompt saved'],
+      baselineErrorSignatures: ids.map((id, i) => id + '|1:2:3:4|' + texts[i]),
+    });
+    errorTilesInDom = [card('jobA', unusual + refund)];
+    expect(await pollHistory(['jobA'], [unusual + ' refresh'])).toMatchObject({ state: 'waiting' });
+    expect(await pollHistory(['jobB'], [unusual + refund])).toMatchObject({ failoverCode: 'unusual_activity' });
+    expect(await pollHistory(['jobA'], ['视频加载失败'])).toMatchObject({ failoverCode: 'unusual_activity' });
+    errorTilesInDom = [card('', unusual + refund)];
+    expect(await pollHistory([], [unusual])).toMatchObject({ state: 'waiting' });
+    errorTilesInDom.push(card('', unusual));
+    expect(await pollHistory([], [unusual])).toMatchObject({ failoverCode: 'unusual_activity' });
+    errorTilesInDom = [card('a', '视频加载失败'), card('b', '请完成人机验证')];
+    expect(await pollHistory([], [])).toMatchObject({ failoverCode: 'unusual_activity' });
+
 
     // New zh-CN error tile at index 1 (while old error tile remains at index 0) MUST trigger FLOW_TILE_LOAD_FAILED
     const newZhCnError = makeDomNode({
@@ -283,6 +317,12 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
     expect(genFailRes.state).toBe('error');
     expect(genFailRes.errorCode).toBe('FLOW_GENERATION_FAILED');
 
+    const audioCard = card('audio', 'warning失败 音频生成失败，请尝试使用其他提示或发送反馈。');
+    errorTilesInDom = [oldErrorTile, audioCard];
+    expect(await pollHistory([], [oldErrorTile.textContent as string])).toMatchObject({ errorCode: 'FLOW_AUDIO_GENERATION_FAILED' });
+    errorTilesInDom.push(card('other', '失败'));
+    expect(await pollHistory([], [oldErrorTile.textContent as string])).toMatchObject({ errorCode: 'FLOW_GENERATION_FAILED' });
+
     // New snackbar alert after submit -> detected & classified
     errorTilesInDom = [oldErrorTile];
     alertsInDom = [
@@ -304,6 +344,33 @@ describe('M2: Extension Chrome Workers Hardening Forensics', () => {
     expect(snackbarRes.state).toBe('error');
     expect(snackbarRes.failoverCode).toBe('rate_limited');
     expect(snackbarRes.errorCode).toBe('RATE_LIMITED');
+
+    for (const [text, code, failoverCode] of [
+      ['请重新登录', 'LOGIN_REQUIRED', 'auth_expired'],
+      ['You do not have permission to use this feature', 'ACCESS_DENIED', 'access_denied'],
+      ['You have reached your daily limit', 'RATE_LIMITED', 'rate_limited'],
+      ['积分不足', 'QUOTA_FULL', 'credits_exhausted'],
+      ['请完成人机验证', 'VERIFICATION_REQUIRED', 'unusual_activity'],
+    ] as const) {
+      dialogs = [makeDomNode({ role: 'dialog', textContent: text })];
+      expect(await worker.call('scanVideoTiles', {})).toMatchObject({ gateError: true, gateCode: code });
+      expect(await worker.call('pollGenerationStatus', {})).toMatchObject({ state: 'error', failoverCode });
+    }
+    dialogs = [];
+    alertsInDom = [];
+    errorTilesInDom = [card('a', unusual)];
+    let click: ((e: { isTrusted: boolean }) => void) | undefined;
+    Object.assign(submitBtnEl, {
+      addEventListener: (_: string, cb: typeof click) => { click = cb; },
+    });
+    const manual = { prompt: 'မင်္ဂလာပါ', deferClick: true, manual: true, waitReadyMs: 300 };
+    expect(await worker.call('fillPromptAndSubmit', manual)).toMatchObject({ deferClickReady: true });
+    errorTilesInDom = [card('a', unusual + refund)];
+    click?.({ isTrusted: true });
+    expect(await worker.call('verifySubmitOutcome', { waitMs: 50 })).toMatchObject({ submitNotAccepted: true });
+    expect(await worker.call('fillPromptAndSubmit', manual)).toMatchObject({ deferClickReady: true });
+    errorTilesInDom.push(card('b', unusual));
+    expect(await worker.call('verifySubmitOutcome', { waitMs: 50 })).toMatchObject({ verificationRequired: true });
   });
 
   it('studio--flow extractVideoTileInfo extracts tileId, mediaId, assetId, assetSignature, observedAt, completedAt without poster false-positives', async () => {
