@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a new version from main after all checks pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,8 +50,16 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (arm64 DMG)
-    runs-on: macos-latest
+    name: Build and verify macOS (${{ matrix.arch }} DMG)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,13 +78,25 @@ jobs:
           npm run typecheck
           npm run build
 
-      - name: Package macOS arm64 DMG
-        run: npx electron-builder --mac dmg --arm64 --publish never
+      # Newer onnxruntime-node releases no longer ship the Darwin x64 binding.
+      - name: Install Intel Mac ONNX runtime
+        if: matrix.arch == 'x64'
+        run: npm install --ignore-scripts --no-save --no-audit --no-fund onnxruntime-node@1.23.2
+
+      - name: Test component installation and local import
+        run: npx vitest run tests/infra-media/mac-ffmpeg.test.ts
+
+      - name: Package native macOS DMG
+        run: npx electron-builder --mac dmg --${{ matrix.arch }} --publish never
+
+      - name: Verify native FFmpeg download, encoding, ONNX and packaged startup
+        timeout-minutes: 8
+        run: node scripts/verify-mac-runtime.mjs ${{ matrix.arch }}
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-arm64-artifacts
+          name: macos-${{ matrix.arch }}-artifacts
           path: |
             release/*.dmg
             release/*.blockmap
@@ -82,11 +107,32 @@ jobs:
     needs:
       - build-windows
       - build-macos
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and prevent reusing an existing release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          else
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq 'length')" = 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -100,7 +146,18 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: Flow-Vids Studio ${{ steps.version.outputs.tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Apple 芯片（M 系列）请选择 mac-arm64.dmg，Intel Mac 请选择 mac-x64.dmg。Windows 请选择 Setup 安装包或 win-x64.zip 便携版。
+
+            Mac 支持 FFmpeg 和 ffprobe 自动下载、Homebrew 识别及手动导入。升级后打开「设置 → 离线组件中心」，点击「仅下载 FFmpeg」或「一键下载缺失组件」。macOS 安装包采用本地签名，未经过 Apple 公证。
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/*
+            release-assets/*.dmg
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/*.blockmap
+            release-assets/SHA256SUMS.txt

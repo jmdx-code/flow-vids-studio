@@ -675,7 +675,7 @@ async function createMainWindow(
   allowedAppOrigin: string,
 ): Promise<BrowserWindow> {
   const iconPath = process.platform === 'darwin' ? undefined : resolveAppIconPath();
-  const appVersion = app.getVersion() || '1.0.0';
+  const appVersion = app.getVersion() || '1.0.1';
 
   const win = new BrowserWindow({
     width: 1440,
@@ -765,7 +765,7 @@ async function initializeServices(): Promise<void> {
     persistence: persistenceClient,
     eventHub,
     assetCacheRootDir,
-    version: app.getVersion() || '1.0.0',
+    version: app.getVersion() || '1.0.1',
     getFfmpegPath: async () => (await cm.resolvePaths()).ffmpegPath,
     onSettingsUpdated: (nextSettings) => {
       cm.updateCustomDirs({
@@ -1043,7 +1043,7 @@ async function initializeServices(): Promise<void> {
     bridgePort: bound.port,
     authToken: bound.authToken,
     extensionDir: resolveExtensionDir(),
-    version: app.getVersion() || '1.0.0',
+    version: app.getVersion() || '1.0.1',
     platform: process.platform,
   };
 
@@ -1058,7 +1058,7 @@ async function initializeServices(): Promise<void> {
       extensionDir: resolveExtensionDir(),
       extensionSourceDir,
       isPackaged: app.isPackaged,
-      version: app.getVersion() || '1.0.0',
+      version: app.getVersion() || '1.0.1',
       startedAt: Date.now(),
     };
     const tmpRuntimeFile = `${runtimeFile}.${process.pid}.tmp`;

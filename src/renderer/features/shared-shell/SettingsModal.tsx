@@ -2260,7 +2260,7 @@ export function SettingsModal({
                 <div className="flex items-start gap-2.5 rounded-md border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-950">
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
                   <p className="leading-relaxed">
-                    所有离线组件仅从官方源直连（HuggingFace 官方 / GitHub BtbN 官方 Release），不经过任何第三方中转，自动继承系统代理，并自动复用本机已有组件。
+                    优先复用本机组件。模型从 Hugging Face 下载，FFmpeg 从 GitHub Releases 下载（Windows 使用 BtbN，macOS 使用 ffmpeg-static），下载后校验 SHA-256。
                   </p>
                 </div>
 
@@ -2270,7 +2270,7 @@ export function SettingsModal({
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-2 font-medium text-blue-700">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>{components.downloadingLabel || '正在从官方源下载并校验组件...'}</span>
+                        <span>{components.downloadingLabel || '正在下载并校验组件...'}</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="font-mono-tabular font-semibold text-blue-700">
@@ -2307,12 +2307,12 @@ export function SettingsModal({
                 <div className="grid grid-cols-2 gap-3">
                   <ComponentCard
                     title="FFmpeg"
-                    subtitle="BtbN GitHub 官方 Release · 音频解码与双模无损/标准视频拼接"
+                    subtitle="音频解码与双模无损/标准视频拼接"
                     item={components.ffmpeg}
                   />
                   <ComponentCard
                     title="ffprobe"
-                    subtitle="BtbN GitHub 官方 Release · 片段质检、流参数探测与时长校验"
+                    subtitle="片段质检、流参数探测与时长校验"
                     item={components.ffprobe}
                   />
                   <ComponentCard

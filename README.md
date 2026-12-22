@@ -13,7 +13,16 @@
 直接前往 [GitHub Releases](https://github.com/jmdx-code/flow-vids-studio/releases) 下载最新预编译安装包（含 `SHA256SUMS.txt` 校验文件）：
 
 - **Windows (x64)**：`Flow-Vids-Studio-Setup-<version>-x64.exe`（NSIS 安装包）或 `Flow-Vids-Studio-<version>-win-x64.zip`（免安装便携包）
-- **macOS (Apple Silicon arm64)**：`Flow-Vids-Studio-<version>-mac-arm64.dmg`
+- **Apple 芯片 Mac（M 系列）** 使用 `Flow-Vids-Studio-<version>-mac-arm64.dmg`
+- **Intel Mac** 使用 `Flow-Vids-Studio-<version>-mac-x64.dmg`
+
+### Mac 首次使用与升级
+
+在「关于本机」查看芯片类型，选择对应的 DMG。退出旧版后将新应用拖入「应用程序」文件夹。当前 DMG 使用本地签名，未经过 Apple 公证。
+
+打开「设置 → 离线组件中心」。已有本机组件时应用会尝试复用。缺少组件时点「仅下载 FFmpeg」或「一键下载缺失组件」，确认 FFmpeg 和 ffprobe 两项都显示就绪。v1.0.0 出现 `FFMPEG_UNSUPPORTED_PLATFORM` 时请先升级。
+
+如无法连接 GitHub，可通过「手动导入本地 FFmpeg 目录」选择同时含有 `ffmpeg` 和 `ffprobe` 的目录。应用会检查常见的 Homebrew 和 MacPorts 安装目录。手动导入的程序会在本机执行，请仅使用可信来源。
 
 ---
 
@@ -49,9 +58,9 @@
 - **首尾静音自动裁切与单片段精修**：自动检测并裁除片段首尾冗长静音（保留自然气口），支持单片段独立预览、手动调整裁剪区间及单段重跑后自动重拼。
 - **智能双模 FFmpeg 拼接**：无裁剪且规格一致时走无损 `-f concat -c copy -movflags +faststart`；启用裁剪、规格不一致或含无音轨片段时自动切标准重编码并补齐静音轨（支持 `libx264` 及 LGPL `libopenh264` 自动回退）。
 
-### 5. 离线强制对齐字幕与纯官方组件中心
+### 5. 离线强制对齐字幕与组件中心
 - 基于 **Silero VAD v5 + Meta MMS-FA INT8 ONNX** 在独立 Electron `UtilityProcess` 中执行离线强制对齐（Windows 优先 DirectML、macOS 默认 CPU），彻底隔离原生推理线程、避免退出死锁。
-- 所有离线组件仅从官方源直连下载（模型：`https://huggingface.co/...`；FFmpeg/ffprobe：`https://github.com/BtbN/FFmpeg-Builds/releases/...`），自动继承系统代理，全程 SHA-256 与 Zip-Slip 防护，并支持自动复用本机已有组件与手动离线目录导入。
+- 模型从 Hugging Face 获取，Windows 使用 [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases) 压缩包，macOS 使用 [ffmpeg-static b6.1.1](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1) 对应 CPU 的独立程序。应用验证下载大小和 SHA-256，在 Mac 上额外验证两项程序的执行权限和版本，再切换到新组件。
 
 ### 6. 本地安全设计
 - Electron 主窗口默认开启 `sandbox: true`、`contextIsolation: true`、`nodeIntegration: false`、严格 CSP 与主帧 IPC 来源校验。
@@ -97,16 +106,20 @@ node tests/electron-e2e-smoke.mjs --packaged-only
 # 本地打包 Windows 目录版（release/win-unpacked）
 npm run package:win
 
-# 本地打包 macOS Apple Silicon DMG
+# 在 Apple 芯片 Mac 上打包原生 DMG
+npm run package:mac
+
+# 在 Intel Mac 上先安装包含 darwin/x64 原生库的 ONNX Runtime，再打包
+npm install --ignore-scripts --no-save onnxruntime-node@1.23.2
 npm run package:mac
 ```
 
 ### 标签自动构建与发布（GitHub Actions）
 
-仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)。每次发新版本时：
+仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)。可在 main 分支运行 Release Desktop Builds，默认仅验证构建，勾选 publish 后才会在全部验证通过后创建新版本标签并发布。也可按以下方式通过标签触发。
 
 1. 更新 `package.json` 中的 `version` 并提交到 `main`；
-2. 创建并推送 `v*` 标签，即可自动并行构建 Windows（x64 NSIS `.exe` + 便携 `.zip`）与 macOS（arm64 `.dmg`）并发布到 GitHub Releases（附带 `SHA256SUMS.txt`）：
+2. 创建并推送 `v*` 标签，即可自动并行构建 Windows（x64 NSIS `.exe` + 便携 `.zip`）与 macOS（arm64 与 x64 两种 `.dmg`）并发布到 GitHub Releases（附带 `SHA256SUMS.txt`）：
 
 ```bash
 git tag -a v1.0.1 -m "Release v1.0.1"

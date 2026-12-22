@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import {
+  chmod,
   copyFile,
   mkdir,
   readdir,
@@ -19,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { open as openZip, type Entry, type ZipFile } from 'yauzl';
 import { z } from 'zod';
+import { macDownloadUrls, macFfmpegAssets } from './mac-ffmpeg.js';
 import type {
   ComponentCenterStatus,
   ComponentItemStatus,
@@ -189,11 +191,11 @@ const BTBN_LATEST_RELEASE_API_URL =
 
 /**
  * Validate that a download URL belongs strictly to an official upstream source
- * (HuggingFace official for ONNX models, or BtbN GitHub Releases for FFmpeg).
+ * (HuggingFace official for ONNX models, or pinned GitHub Releases for FFmpeg).
  */
 export function assertOfficialDownloadUrl(
   rawUrl: string,
-  expectedKind: 'huggingface' | 'btbn',
+  expectedKind: 'huggingface' | 'btbn' | 'mac-ffmpeg',
 ): URL {
   let parsed: URL;
   try {
@@ -204,7 +206,9 @@ export function assertOfficialDownloadUrl(
   if (parsed.protocol !== 'https:') {
     throw new Error(`OFFICIAL_URL_HTTPS_REQUIRED: ${rawUrl}`);
   }
-  if (expectedKind === 'huggingface') {
+  if (expectedKind === 'mac-ffmpeg') {
+    if (!macDownloadUrls.includes(rawUrl)) throw new Error('OFFICIAL_FFMPEG_URL_REJECTED');
+  } else if (expectedKind === 'huggingface') {
     if (parsed.hostname !== 'huggingface.co' || !rawUrl.startsWith(HUGGINGFACE_OFFICIAL_PREFIX)) {
       throw new Error(`OFFICIAL_MODEL_URL_REJECTED: ${rawUrl}`);
     }
@@ -271,7 +275,7 @@ export async function getOfficialDownloadUrls(
     return spec.officialUrl;
   });
   assertOfficialDownloadUrl(descriptor.archiveUrl, 'btbn');
-  urls.push(descriptor.archiveUrl);
+  urls.push(descriptor.archiveUrl, ...macDownloadUrls);
   return urls;
 }
 
@@ -614,10 +618,10 @@ interface FfmpegLookupResult {
 }
 
 /**
- * Manages all offline runtime components from official upstream sources ONLY:
+ * Manages offline components from the configured upstream releases:
  * - Meta MMS-FA ONNX INT8 + vocab.json (HuggingFace official)
  * - Silero VAD v5 ONNX (HuggingFace official)
- * - FFmpeg + ffprobe (BtbN/FFmpeg-Builds GitHub Releases official)
+ * - FFmpeg + ffprobe (BtbN Windows archives or pinned macOS ffmpeg-static builds)
  */
 export class ComponentManager {
   public readonly modelsDir: string;
@@ -717,6 +721,13 @@ export class ComponentManager {
     add(this.customFfmpegDir, this.customFfmpegDir !== null && path.resolve(this.customFfmpegDir) === this.runtimeDir);
     add(envDir, Boolean(envDir && path.resolve(envDir) === this.runtimeDir));
     add(this.runtimeDir, true);
+    // Finder launches do not normally inherit a user's shell PATH.
+    if (this.searchSystemPath && this.platformArch.startsWith('darwin-')) {
+      const apple = this.platformArch === 'darwin-arm64';
+      add(apple ? '/opt/homebrew/bin' : '/usr/local/bin', false);
+      add(apple ? '/usr/local/bin' : '/opt/homebrew/bin', false);
+      add('/opt/local/bin', false);
+    }
     return ordered;
   }
 
@@ -942,13 +953,10 @@ export class ComponentManager {
   }
 
   private async lookupFfmpegPair(): Promise<FfmpegLookupResult> {
-    let descriptor: MediaRuntimeDescriptor | null = null;
-    try {
-      descriptor = await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath);
-    } catch {
-      descriptor = null;
-    }
-
+    const macAssets = macFfmpegAssets(this.platformArch);
+    const descriptor = macAssets
+      ? null
+      : await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath).catch(() => null);
     const ffmpegExe = exeName('ffmpeg', this.platformArch);
     const ffprobeExe = exeName('ffprobe', this.platformArch);
 
@@ -957,7 +965,12 @@ export class ComponentManager {
 
     const searchDirs = this.getFfmpegSearchDirs();
     for (const { dir, isManaged } of searchDirs) {
-      if (isManaged) {
+      if (isManaged && macAssets && existsSync(path.join(dir, 'component.json'))) {
+        // Do not execute a corrupted/stale managed binary or trust a local checksum override.
+        const checks = await Promise.all(macAssets.map(asset =>
+          this.verifyFileSha256Cached(path.join(dir, 'bin', asset.name), asset.bytes, asset.sha256)));
+        if (!checks.every(check => check.ok)) continue;
+      } else if (isManaged && !macAssets) {
         const pinned = await this.checkManagedPinnedRuntime(dir, descriptor);
         if (pinned && pinned.ffmpeg.ready && pinned.ffprobe.ready) {
           return pinned;
@@ -1137,7 +1150,7 @@ export class ComponentManager {
 
   private async downloadStreamVerified(params: {
     url: string;
-    urlKind: 'huggingface' | 'btbn';
+    urlKind: 'huggingface' | 'btbn' | 'mac-ffmpeg';
     partPath: string;
     expectedBytes: number;
     expectedSha256: string;
@@ -1256,7 +1269,7 @@ export class ComponentManager {
     this.downloadProgress = 0;
     this.lastDownloadError = null;
 
-    const baseStatus = await this.getStatus();
+    let baseStatus: ComponentCenterStatus;
     let lastEmitAt = 0;
 
     const reportProgress = (pct: number, currentLabel: string, force = false) => {
@@ -1277,6 +1290,7 @@ export class ComponentManager {
     };
 
     try {
+      baseStatus = await this.getStatus();
       reportProgress(0, label, true);
       await work(abortController.signal, reportProgress);
       this.downloading = false;
@@ -1459,28 +1473,84 @@ export class ComponentManager {
     };
   }
 
+  private async installRuntime(staged: string): Promise<void> {
+    const backup = this.runtimeDir + '.previous-' + randomUUID();
+    const hadRuntime = existsSync(this.runtimeDir);
+    if (hadRuntime) await rename(this.runtimeDir, backup);
+    try {
+      await rename(staged, this.runtimeDir);
+    } catch (error) {
+      if (hadRuntime) await rename(backup, this.runtimeDir);
+      throw error;
+    }
+    this.hashVerifyCache.clear();
+    this.binaryProbeCache.clear();
+    if (hadRuntime) await rm(backup, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  private async verifyMacPrograms(binDir: string): Promise<void> {
+    for (const name of ['ffmpeg', 'ffprobe']) {
+      const file = path.join(binDir, name);
+      await chmod(file, 0o755);
+      const probe = await this.probeBinaryFn(file);
+      if (!probe.ok || !probe.version?.toLowerCase().startsWith(name + ' version ')) {
+        throw new Error(`无法运行 ${name}（${this.platformArch}）。${probe.error || '请检查程序版本和执行权限。'}`);
+      }
+    }
+  }
+
   private async performFfmpegDownload(
     signal: AbortSignal,
     reportProgress: (pct: number, label: string, force?: boolean) => void,
     progressOffsetBytes = 0,
     overallTotalBytes?: number,
   ): Promise<void> {
-    const descriptor = await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath);
-    if (descriptor.platform !== this.platformArch) {
-      throw new Error(
-        `FFMPEG_UNSUPPORTED_PLATFORM: pinned official build is for ${descriptor.platform}, current is ${this.platformArch}`,
-      );
-    }
-
-    const totalBytes = Math.max(1, overallTotalBytes ?? descriptor.archiveBytes);
-    let completedBytes = progressOffsetBytes;
-
     const currentPair = await this.lookupFfmpegPair();
     if (currentPair.ffmpeg.ready && currentPair.ffprobe.ready) {
-      reportProgress(((completedBytes + descriptor.archiveBytes) / totalBytes) * 100, 'FFmpeg ready', true);
+      reportProgress(100, 'FFmpeg ready', true);
+      return;
+    }
+    const macAssets = macFfmpegAssets(this.platformArch);
+    let completedBytes = progressOffsetBytes;
+    if (macAssets) {
+      const total = overallTotalBytes ?? macAssets.reduce((n, asset) => n + asset.bytes, completedBytes);
+      const staged = path.join(path.dirname(this.runtimeDir), '.ffmpeg-install-' + randomUUID());
+      const binDir = path.join(staged, 'bin');
+      try {
+        await mkdir(binDir, { recursive: true });
+        for (const asset of macAssets) {
+          signal.throwIfAborted();
+          const label = `正在下载 ${asset.name}（${this.platformArch}）`;
+          reportProgress(completedBytes / total * 100, label, true);
+          await this.downloadStreamVerified({
+            url: asset.url, urlKind: 'mac-ffmpeg', partPath: path.join(binDir, asset.name),
+            expectedBytes: asset.bytes, expectedSha256: asset.sha256, signal,
+            onChunkBytes: delta => {
+              completedBytes += delta;
+              reportProgress(Math.min(99, completedBytes / total * 100), label);
+            },
+          });
+        }
+        signal.throwIfAborted();
+        reportProgress(99, '正在验证 FFmpeg 和 ffprobe 执行权限与版本', true);
+        await this.verifyMacPrograms(binDir);
+        await writeFile(path.join(staged, 'component.json'), JSON.stringify({
+          platform: this.platformArch, installedAt: Date.now(), assets: macAssets,
+        }), 'utf8');
+        signal.throwIfAborted();
+        await this.installRuntime(staged);
+        reportProgress(100, 'FFmpeg 和 ffprobe 已安装', true);
+      } finally {
+        await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+      }
       return;
     }
 
+    const descriptor = await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath);
+    if (descriptor.platform !== this.platformArch) {
+      throw new Error(`FFMPEG_UNSUPPORTED_PLATFORM: ${this.platformArch} 暂无自动下载包，请手动导入包含 ffmpeg 和 ffprobe 的目录`);
+    }
+    const totalBytes = Math.max(1, overallTotalBytes ?? descriptor.archiveBytes);
     const parentDir = path.dirname(this.runtimeDir);
     await mkdir(parentDir, { recursive: true });
     const tempDir = path.join(parentDir, `.ffmpeg-install-${randomUUID()}`);
@@ -1639,10 +1709,7 @@ export class ComponentManager {
       );
 
       signal.throwIfAborted();
-      await rm(this.runtimeDir, { recursive: true, force: true });
-      await rename(stagedDir, this.runtimeDir);
-      this.hashVerifyCache.clear();
-      this.binaryProbeCache.clear();
+      await this.installRuntime(stagedDir);
       reportProgress((completedBytes / totalBytes) * 100, 'FFmpeg + ffprobe installed', true);
     } finally {
       await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1670,16 +1737,12 @@ export class ComponentManager {
   ): Promise<ComponentCenterStatus> {
     return this.runDownloadSession('Downloading offline components', onProgress, async (signal, report) => {
       const modelsBytes = this.modelSpecs.reduce((sum, spec) => sum + spec.sizeBytes, 0);
-      let ffmpegBytes = 0;
-      let needsFfmpeg = false;
       const ffmpegPair = await this.lookupFfmpegPair();
-      if (!ffmpegPair.ffmpeg.ready || !ffmpegPair.ffprobe.ready) {
-        const descriptor = await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath);
-        if (descriptor.platform === this.platformArch) {
-          ffmpegBytes = descriptor.archiveBytes;
-          needsFfmpeg = true;
-        }
-      }
+      const needsFfmpeg = !ffmpegPair.ffmpeg.ready || !ffmpegPair.ffprobe.ready;
+      const ffmpegBytes = needsFfmpeg
+        ? macFfmpegAssets(this.platformArch)?.reduce((sum, asset) => sum + asset.bytes, 0)
+          ?? (await loadMediaRuntimeDescriptor(this.mediaRuntimeConfigPath)).archiveBytes
+        : 0;
 
       const overallBytes = Math.max(1, modelsBytes + ffmpegBytes);
       const afterModels = await this.performModelsDownload(signal, report, 0, overallBytes);
@@ -1823,7 +1886,7 @@ export class ComponentManager {
       }
     }
 
-    if (!matchesPinnedDescriptor) {
+    if (!matchesPinnedDescriptor && !this.platformArch.startsWith('darwin-')) {
       const [ffmpegProbe, ffprobeProbe] = await Promise.all([
         this.probeBinaryFn(path.join(sourceBinDir, ffmpegExe)),
         this.probeBinaryFn(path.join(sourceBinDir, ffprobeExe)),
@@ -1846,14 +1909,13 @@ export class ComponentManager {
     try {
       const entries = await readdir(sourceBinDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isFile()) continue;
+        const program = entry.name === ffmpegExe || entry.name === ffprobeExe;
+        if (!entry.isFile() && !(program && entry.isSymbolicLink())) continue;
         const lower = entry.name.toLowerCase();
         const shouldCopy =
-          entry.name === ffmpegExe ||
-          entry.name === ffprobeExe ||
-          lower.endsWith('.dll') ||
-          lower.endsWith('.dylib') ||
-          lower.includes('.so');
+          program ||
+          (this.platformArch.startsWith('darwin-') ? lower.endsWith('.dylib') :
+            lower.endsWith('.dll') || lower.includes('.so'));
         if (!shouldCopy) continue;
         await copyFile(path.join(sourceBinDir, entry.name), path.join(stagedBinDir, entry.name));
       }
@@ -1882,10 +1944,9 @@ export class ComponentManager {
         );
       }
 
-      await rm(this.runtimeDir, { recursive: true, force: true });
-      await rename(tempDir, this.runtimeDir);
-      this.hashVerifyCache.clear();
-      this.binaryProbeCache.clear();
+      if (this.platformArch.startsWith('darwin-')) await this.verifyMacPrograms(stagedBinDir);
+      await this.installRuntime(tempDir);
+      this.lastDownloadError = null;
     } catch (error) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
       throw error;

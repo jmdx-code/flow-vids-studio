@@ -3,7 +3,7 @@ export const APP_FULL_NAME = 'Flow·Vids 制片与字幕工作台';
 export const APP_VERSION: string =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim().length > 0
     ? __APP_VERSION__
-    : '1.0.0';
+    : '1.0.1';
 
 export const PROMPT_PLACEHOLDER_CHIPS: ReadonlyArray<{
   token: string;

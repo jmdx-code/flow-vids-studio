@@ -362,7 +362,7 @@ export function ClipboardImportModal({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-700">
-                剪贴板原始数据（可直接在此处按 Ctrl+V 重新粘贴）
+                剪贴板原始数据（可直接在此处按 Ctrl+V 或 ⌘V 重新粘贴）
               </span>
               <span className="font-mono-tabular text-[11px] text-slate-500">
                 检测到 {parsedMatrix.length} 行 × {maxColumns} 列
@@ -377,7 +377,7 @@ export function ClipboardImportModal({
                 setRawHtml('');
                 setRawPlain(e.target.value);
               }}
-              placeholder="从 Google 表格或 Excel 复制后，点击此处按 Ctrl+V 粘贴（支持项目名列、文案列、谷歌图片链接列）"
+              placeholder="从 Google 表格或 Excel 复制后，点击此处按 Ctrl+V 或 ⌘V 粘贴（支持项目名列、文案列、谷歌图片链接列）"
               className="font-myanmar w-full rounded-md border border-slate-300 bg-slate-50/50 p-2 text-xs text-slate-800 focus:border-blue-600 focus:bg-white focus:outline-none"
             />
           </div>

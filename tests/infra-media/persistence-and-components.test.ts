@@ -592,9 +592,9 @@ describe('PersistenceClient (node:sqlite WAL persistence)', () => {
 // ============================================================================
 
 describe('ComponentManager (official sources, local reuse, Zip-Slip protection)', () => {
-  it('enforces official-only upstream URLs (HuggingFace and BtbN GitHub Releases)', async () => {
+  it('limits model and media downloads to approved upstreams', async () => {
     const urls = await getOfficialDownloadUrls();
-    expect(urls.length).toBe(OFFICIAL_MODEL_MANIFEST.length + 1);
+    expect(urls.length).toBe(OFFICIAL_MODEL_MANIFEST.length + 5);
 
     for (const rawUrl of urls) {
       const parsed = new URL(rawUrl);
@@ -603,7 +603,8 @@ describe('ComponentManager (official sources, local reuse, Zip-Slip protection)'
       const isOfficialBtbn = rawUrl.startsWith(
         'https://github.com/BtbN/FFmpeg-Builds/releases/download/',
       );
-      expect(isOfficialHf || isOfficialBtbn).toBe(true);
+      const isMacBuild = rawUrl.startsWith('https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/');
+      expect(isOfficialHf || isOfficialBtbn || isMacBuild).toBe(true);
       expect(['huggingface.co', 'github.com']).toContain(parsed.hostname);
     }
 

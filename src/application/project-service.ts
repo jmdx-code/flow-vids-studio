@@ -196,7 +196,7 @@ export class ProjectService {
     this.persistence = options.persistence;
     this.eventHub = options.eventHub;
     this.assetCacheRootDir = path.resolve(options.assetCacheRootDir);
-    this.version = options.version ?? '1.0.0';
+    this.version = options.version ?? '1.0.1';
     this.getFfmpegPath = options.getFfmpegPath;
     this.imageFetchOptions = options.imageFetchOptions;
     this.onSettingsUpdated = options.onSettingsUpdated;

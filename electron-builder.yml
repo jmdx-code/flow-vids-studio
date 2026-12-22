@@ -63,10 +63,7 @@ mac:
     - "package.json"
     - "!release{,/**/*}"
     - "!node_modules/onnxruntime-node/bin/napi-v6/win32"
-    - "!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64"
   target:
     - target: dmg
-      arch:
-        - arm64
 dmg:
   title: "Flow-Vids Studio ${version}"

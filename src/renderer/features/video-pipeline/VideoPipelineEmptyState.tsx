@@ -112,7 +112,7 @@ export function VideoPipelineEmptyState({
               </span>
             </div>
             <p className="text-xs leading-relaxed text-slate-500">
-              从 Google 表格或 Excel 复制多行文案与图片链接，直接按 Ctrl+V 即可识别列映射、提取超链接并批量建项。
+              从 Google 表格或 Excel 复制多行文案与图片链接，直接按 Ctrl+V 或 ⌘V 即可识别列映射、提取超链接并批量建项。
             </p>
 
             {/* Sample structure table */}
@@ -155,7 +155,7 @@ export function VideoPipelineEmptyState({
             className="mt-4 flex h-9 w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:border-blue-400 hover:bg-blue-50/40 hover:text-blue-700"
           >
             <ClipboardPaste className="h-3.5 w-3.5 text-blue-600" />
-            <span>从剪贴板批量导入 (Ctrl+V)</span>
+            <span>从剪贴板批量导入 (Ctrl+V / ⌘V)</span>
           </button>
         </section>
 
